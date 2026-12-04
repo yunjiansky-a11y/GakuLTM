@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "gaku-autotools": {
+      "command": "python",
+      "args": [
+        "<path-to-GakuAutoTools>/python/gaku_mcp_server.py"
+      ],
+      "env": {
+        "GAKU_AUTOTOOLS_PORT": "17170",
+        "GAKU_GAME_ROOT": "<optional-path-to-gakumas-folder>"
+      }
+    }
+  }
+}

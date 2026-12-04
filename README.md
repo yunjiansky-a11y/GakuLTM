@@ -56,6 +56,20 @@
 
 ---
 
+## AI 自动生成灯光时间轴
+
+配合 **GakuAutoTools MCP**，AI 可以自动完成「分析 GakuMotion 曲目音频 → 生成灯光时间轴 → 载入游戏」：
+
+- 复用 `tools/ai_lighting/` 下的脚本：`analyze_music.py`（BPM/拍点/能量/段落）、`generate_lighting.py`（每拍关键帧 + 段落配色 + 扫光）、`apply_lighting.py`（安装并载入）
+- 一键流程：`python run_pipeline.py --motion SOS --style cyber --name AI_SOS_stage --apply`
+- MCP 工具（GakuAutoTools `gaku_mcp_server.py`）：`gaku_gakultm_scan`、`gaku_gakultm_preset_load`、`gaku_gakultm_state`、`gaku_capture_window` 等
+- 详细流程与 MCP 配置见 [docs/AI_LIGHTING.md](docs/AI_LIGHTING.md)
+
+> 已实测：AI 生成预设可在游戏内载入并按时间轴变化；`gakultm.state` 可读取 GakuMotion 播放时间。
+> `motion.*` MCP 工具需要带 GakuAutoTools Adapter 的 GakuMotion 构建（v0.2.0-rc.1+）。
+
+---
+
 ## 预设一览（v0.9.84）
 
 | 文件 | 用途 |
