@@ -3529,9 +3529,15 @@ namespace
 		const bool have = g_mmdMaterialsOn.load(std::memory_order_relaxed);
 		if (want && !have)
 		{
-			// 外部 bundle / SRM 加载实测会让游戏在 UnityPlayer 内崩溃，暂不启用；
-			// 只使用游戏内置受光 shader 兜底，保证绝不崩溃。
-			Log("[LTM] mmd materials: external bundle loading disabled (engine crash risk)");
+			// 结论（2026-12-05）：本构建加载外部 AssetBundle（哪怕只含 TextAsset）都会在
+			// UnityPlayer 内崩溃，SRM 与自建路径一致，与 shader/管线无关。
+			// 因此外部加载保持禁用，保证绝不崩溃；加载路径代码保留待引擎/loader 修复后启用。
+			static bool loggedDisabled = false;
+			if (!loggedDisabled)
+			{
+				loggedDisabled = true;
+				Log("[LTM] mmd materials: external bundle loading disabled (engine crash, text-only bundle reproduced)");
+			}
 		}
 		if (want && have)
 		{
@@ -7095,7 +7101,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.91\"";
+		body += ",\"version\":\"0.9.92\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
@@ -8136,7 +8142,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
 	if (!output) return GAKU_E_INVALID_ARGUMENT;
 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
-		"gakultm", "GakuLTM 灯光台", "0.9.91",
+		"gakultm", "GakuLTM 灯光台", "0.9.92",
 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
 	*output = descriptor;
 	return GAKU_OK;

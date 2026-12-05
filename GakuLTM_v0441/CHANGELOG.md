@@ -1,3 +1,13 @@
+## v0.9.92（未发布：AssetBundle 崩溃定位结论）
+
+- 复现矩阵（均为 6000.0.77f1 打包）：URP shader bundle、Built-in shader bundle、
+  **仅含 TextAsset 的 814 字节 bundle** —— 开启 MMD 材质后全部崩在 UnityPlayer 偏移 0xBD0B6。
+- 结论：本游戏构建**加载任何外部 AssetBundle 都会崩**，与 shader、管线、bundle 版本无关；
+  `AssetBundle.LoadFromFile` 已被裁剪，`LoadFromMemory` 可用但调用即崩。
+- GakuSRM 侧已修：4 处 AssetBundle 裸函数指针调用改为 `il2cpp_runtime_invoke`，
+  并给重复头文件加守卫（修复编译），但引擎侧崩溃与 ABI 无关。
+- LTM 行为：外部加载默认禁用，开启 MMD 不会再崩（实测崩溃计数不增加）。
+
 ## v0.9.91（未发布：MMD 材质安全收口）
 
 - 外部 AssetBundle 加载实测会在 **UnityPlayer 内稳定崩溃**（偏移 0xBD0B6），
