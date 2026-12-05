@@ -17,6 +17,24 @@ AI_<曲名>.preset.json
 <游戏>/GakuLoader/plugins/GakuLTM/presets/AI_<曲名>.json → gakultm.preset_load
 ```
 
+## 原理
+
+1. **分析**：16 kHz 单声道 → STFT 频谱 → onset 通量 → 自相关测 BPM → 折叠求拍点相位 → 每拍能量 → 4 拍小节分段
+2. **生成**：复用基础预设灯位；每拍一帧，亮度 = 基础强度 × (0.55 + 1.15×能量) × 小节首拍脉冲；颜色按段落主题；Side/Back/Top 每两拍扫动
+3. **播放**：GakuLTM 每帧取 GakuMotion 播放时间，对关键帧插值后写 Light（intensity/color/rotation）
+4. **AI 闭环**：GakuAutoTools MCP 暴露 `motion.*` + `gakultm.*`，AI 可 load/seek/play + 载入预设 + 抓帧验证
+
+## 不同摄影棚亮度差异（--auto-gain）
+
+亮场景（教室/海边）有烘焙光照，固定 gain 14 的预设叠加灯光会很弱，看起来“没效果”。
+用 `--auto-gain` 自动测光并放大 gain（暂停动作 → 关灯基准 → 逐档放大到可见）：
+
+```bash
+python run_pipeline.py --motion SOS --name AI_SOS_stage --apply --auto-gain
+```
+
+明亮摄影棚实测：gain 14 → 35.9（开/关灯亮度差 9.8 → 35.1）。
+
 ## 依赖
 
 - Python 3.10+，`numpy`
