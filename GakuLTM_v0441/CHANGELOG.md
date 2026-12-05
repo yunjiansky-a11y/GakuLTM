@@ -1,3 +1,17 @@
+## v0.9.93（未发布：修复版本字符串误用导致的崩溃）
+
+- 根因：`GameUnityVersion()` 把 `Application.unityVersion`（System.String）当 UnityEngine.Object
+  传给 `Object.get_name`，属于无效调用，开启 MMD 材质时必崩（UnityPlayer 偏移 0xBD0B6）。
+  改为直接读取 Il2CppString（length@0x10 / chars@0x14）。
+- 修复后逐段定位到的引擎限制（仍然禁用外部加载）：
+  - `AssetBundle.LoadFromFile`：方法查找为 null（裁剪）
+  - `AssetBundle.LoadFromMemory`：调用即崩（SRM 路径已用 runtime_invoke，仍崩）
+  - `AssetBundle.LoadFromFileAsync`：请求能创建，但 `isDone` 永远 false，永远不完成
+- GakuSRM 侧改动（未推送）：AssetBundle 裸函数指针改 `il2cpp_runtime_invoke`、头文件守卫、加载日志；
+  并用 zig 重新编译通过。
+- 结论：本构建下 IL2CPP 侧无法加载外部 AssetBundle；同机 `gakumas-mod-runtime`（托管）可成功加载
+  shader bundle（其 BUILD-NOTES 记录 "Actual Unity loading succeeded"），后续应走托管插件路线。
+
 ## v0.9.92（未发布：AssetBundle 崩溃定位结论）
 
 - 复现矩阵（均为 6000.0.77f1 打包）：URP shader bundle、Built-in shader bundle、

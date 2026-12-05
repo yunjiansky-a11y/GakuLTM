@@ -536,7 +536,7 @@ namespace
 	void* g_mmdBundle = nullptr;
 	bool g_mmdBundleExtracted = false;
 	int g_mmdSwapOnlyIndex = -1;   // >=0 时只替换该索引的渲染器（分级验证用）
-	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 外部 AssetBundle 加载会在 UnityPlayer 内崩溃，默认禁用
+	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 引擎侧 AssetBundle API 均不可用
 	FnClassFromName g_classFromName = nullptr;
 	FnAssemblyImage g_assemblyImage = nullptr;
 	FnImageName g_imageName = nullptr;
@@ -696,6 +696,20 @@ namespace
 		if (!data) return false;
 		out = Color{ data[0], data[1], data[2], data[3] };
 		return true;
+	}
+
+	// 直接读 Il2CppString（length@0x10, chars@0x14），不经过 Object.get_name。
+	std::string ManagedString(void* string)
+	{
+		if (!string) return {};
+		const int length = *reinterpret_cast<int*>(static_cast<char*>(string) + 0x10);
+		const wchar_t* chars = reinterpret_cast<const wchar_t*>(static_cast<char*>(string) + 0x14);
+		if (length <= 0 || !chars) return {};
+		const int bytes = WideCharToMultiByte(CP_UTF8, 0, chars, length, nullptr, 0, nullptr, nullptr);
+		if (bytes <= 0) return {};
+		std::string out(static_cast<size_t>(bytes), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, chars, length, out.data(), bytes, nullptr, nullptr);
+		return out;
 	}
 
 	std::string GetName(void* object)
@@ -3102,13 +3116,29 @@ namespace
 	{
 		if (!g_mmdBundleRequest || g_mmdBundle) return;
 		static void* getAssetBundle = nullptr;
+		static void* getIsDone = nullptr;
 		if (!getAssetBundle)
 		{
 			void* requestClass = FindClassAnywhere("UnityEngine", "AssetBundleCreateRequest");
 			if (!requestClass) return;
 			getAssetBundle = Method(requestClass, "get_assetBundle", 0);
+			getIsDone = Method(requestClass, "get_isDone", 0);
+			if (!getIsDone)
+			{
+				void* asyncClass = FindClassAnywhere("UnityEngine", "AsyncOperation");
+				if (asyncClass) getIsDone = Method(asyncClass, "get_isDone", 0);
+			}
 		}
-		if (!getAssetBundle) return;
+		if (!getAssetBundle || !getIsDone) return;
+		bool done = false;
+		const bool readOk = ReadBool(getIsDone, g_mmdBundleRequest, done);
+		static int pollLogs = 0;
+		if (pollLogs < 6)
+		{
+			++pollLogs;
+			Log("[LTM] mmd bundle poll: ok=%d done=%d", readOk ? 1 : 0, done ? 1 : 0);
+		}
+		if (!readOk || !done) return;
 		const Invocation result = InvokeEx(g_mmdBundleRequest, getAssetBundle, nullptr);
 		void* bundle = result.ok ? result.value : nullptr;
 		if (!bundle) return;
@@ -3136,7 +3166,7 @@ namespace
 			if (getter)
 			{
 				const Invocation result = InvokeEx(nullptr, getter, nullptr);
-				if (result.ok && result.value) cached = GetName(result.value);
+				if (result.ok && result.value) cached = ManagedString(result.value);
 			}
 		}
 		if (cached.empty()) cached = "6000.0.77f1";
@@ -3536,7 +3566,7 @@ namespace
 			if (!loggedDisabled)
 			{
 				loggedDisabled = true;
-				Log("[LTM] mmd materials: external bundle loading disabled (engine crash, text-only bundle reproduced)");
+				Log("[LTM] mmd materials: external bundle loading disabled (engine stubs: LoadFromFile missing, LoadFromMemory crashes, LoadFromFileAsync never completes)");
 			}
 		}
 		if (want && have)
@@ -7101,7 +7131,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.92\"";
+		body += ",\"version\":\"0.9.93\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
@@ -8142,7 +8172,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
 	if (!output) return GAKU_E_INVALID_ARGUMENT;
 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
-		"gakultm", "GakuLTM 灯光台", "0.9.92",
+		"gakultm", "GakuLTM 灯光台", "0.9.93",
 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
 	*output = descriptor;
 	return GAKU_OK;
