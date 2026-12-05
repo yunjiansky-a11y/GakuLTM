@@ -536,7 +536,7 @@ namespace
 	void* g_mmdBundle = nullptr;
 	bool g_mmdBundleExtracted = false;
 	int g_mmdSwapOnlyIndex = -1;   // >=0 时只替换该索引的渲染器（分级验证用）
-	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 实测 LoadFromFileAsync 会崩游戏，默认关闭
+	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 外部 AssetBundle 加载会在 UnityPlayer 内崩溃，默认禁用
 	FnClassFromName g_classFromName = nullptr;
 	FnAssemblyImage g_assemblyImage = nullptr;
 	FnImageName g_imageName = nullptr;
@@ -2980,6 +2980,27 @@ namespace
 
 	// 从 <plugins>/GakuLTM/mmd.bundle 加载外部 MMD 材质 shader（LoadAllAssets 后按类型挑 Shader）。
 	// 从已加载的 AssetBundle 里取出 Shader。
+	std::string GameUnityVersion();
+
+	bool MmdBundleVersionMatches(const std::wstring& path)
+	{
+		std::ifstream file(std::filesystem::path(path), std::ios::binary);
+		if (!file) return false;
+		char header[512]{};
+		file.read(header, sizeof(header) - 1);
+		const std::string text(header, static_cast<size_t>(file.gcount()));
+		const size_t pos = text.find("6000.");
+		if (pos == std::string::npos) { Log("[LTM] mmd bundle: version header not found"); return false; }
+		size_t end = pos;
+		while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '.')) ++end;
+		const std::string bundleVersion = text.substr(pos, end - pos);
+		const std::string gameVersion = GameUnityVersion();
+		const bool match = !gameVersion.empty() && bundleVersion == gameVersion;
+		if (!match)
+			Log("[LTM] mmd bundle: Unity version mismatch bundle=%s game=%s (refusing to load)",
+				bundleVersion.c_str(), gameVersion.c_str());
+		return match;
+	}
 	void ExtractShaderFromBundle(void* bundle)
 	{
 		if (!bundle) return;
@@ -3058,6 +3079,7 @@ namespace
 			Log("[LTM] mmd bundle: not found");
 			return;
 		}
+		if (!MmdBundleVersionMatches(path)) { Log("[LTM] mmd bundle: version mismatch, abort"); return; }
 		void* bundleClass = FindClassAnywhere("UnityEngine", "AssetBundle");
 		if (!bundleClass) { Log("[LTM] mmd bundle: class missing"); return; }
 		static void* loadAsync = nullptr;
@@ -3095,30 +3117,13 @@ namespace
 	}
 
 	std::string GameUnityVersion();
+	bool MmdBundleVersionMatches(const std::wstring& path);
 
 	// AssetBundle 必须与游戏 Unity 版本一致，否则加载 shader 会直接崩。
 	// 读 bundle 头里的 UnityFS 版本串（如 6000.0.77f1）与运行版本比对。
 	std::string GameUnityVersion();
 
-	bool MmdBundleVersionMatches(const std::wstring& path)
-	{
-		std::ifstream file(std::filesystem::path(path), std::ios::binary);
-		if (!file) return false;
-		char header[512]{};
-		file.read(header, sizeof(header) - 1);
-		const std::string text(header, static_cast<size_t>(file.gcount()));
-		const size_t pos = text.find("6000.");
-		if (pos == std::string::npos) { Log("[LTM] mmd bundle: version header not found"); return false; }
-		size_t end = pos;
-		while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '.')) ++end;
-		const std::string bundleVersion = text.substr(pos, end - pos);
-		const std::string gameVersion = GameUnityVersion();
-		const bool match = !gameVersion.empty() && bundleVersion == gameVersion;
-		if (!match)
-			Log("[LTM] mmd bundle: Unity version mismatch bundle=%s game=%s (refusing to load)",
-				bundleVersion.c_str(), gameVersion.c_str());
-		return match;
-	}
+
 
 	std::string GameUnityVersion()
 	{
@@ -3522,7 +3527,12 @@ namespace
 		}
 		const bool want = g_mmdMaterialsRequested.load(std::memory_order_relaxed);
 		const bool have = g_mmdMaterialsOn.load(std::memory_order_relaxed);
-		if (want && !have) EnsureMmdShaderViaSrm();
+		if (want && !have)
+		{
+			// 外部 bundle / SRM 加载实测会让游戏在 UnityPlayer 内崩溃，暂不启用；
+			// 只使用游戏内置受光 shader 兜底，保证绝不崩溃。
+			Log("[LTM] mmd materials: external bundle loading disabled (engine crash risk)");
+		}
 		if (want && have)
 		{
 			static ULONGLONG lastGlobals = 0;
@@ -7085,7 +7095,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.90\"";
+		body += ",\"version\":\"0.9.91\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
@@ -8126,7 +8136,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
 	if (!output) return GAKU_E_INVALID_ARGUMENT;
 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
-		"gakultm", "GakuLTM 灯光台", "0.9.90",
+		"gakultm", "GakuLTM 灯光台", "0.9.91",
 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
 	*output = descriptor;
 	return GAKU_OK;

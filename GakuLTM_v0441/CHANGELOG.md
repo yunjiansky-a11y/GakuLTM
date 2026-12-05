@@ -1,3 +1,13 @@
+## v0.9.91（未发布：MMD 材质安全收口）
+
+- 外部 AssetBundle 加载实测会在 **UnityPlayer 内稳定崩溃**（偏移 0xBD0B6），
+  SRM `loadShader` 与自建 `LoadFromFileAsync` 两条路径都一样；bundle 已用
+  Unity 6000.0.77f1 重新打包仍复现，故不是版本不匹配问题。
+- 处理：**禁用外部 bundle / SRM 加载**，只保留游戏内置受光 shader 兜底；
+  开启「MMD 材质」不会再崩溃（实测崩溃计数不增加）。
+- 保留：Unity 版本校验（未来恢复加载时拒绝不匹配 bundle）。
+- 面板文案：实验功能默认停用。
+
 # v0.9.44 — Actor lighting callback serialization\n\n- Serialize actor Volume discovery, writes, and readback on the same render-frame callback.\n- Keep the Tick fallback only when the render-frame hook is inactive.\n- Replace UI/preset direct writes to `g_actor.nextResolve` with an atomic re-resolve request.\n- This addresses a confirmed C++ data race in the v0.9.43 hotfix1 actor-lighting path.\n- Does not yet add direct Renderer lighting; game toon-renderer compatibility must be verified before implementing that path.\n\n# v0.9.43 hotfix 1 — compile fixes
 
 - 修复 `listRead` 未声明导致的编译错误。
