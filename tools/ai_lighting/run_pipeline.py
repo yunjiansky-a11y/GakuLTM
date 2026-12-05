@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--out-dir", default=str(HERE / "out"))
     ap.add_argument("--apply", action="store_true", help="安装到游戏并载入")
+    ap.add_argument("--auto-gain", action="store_true", help="按当前摄影棚亮度自动放大 gain")
     ap.add_argument("--url", default=apply_lighting.DEFAULT_URL)
     args = ap.parse_args()
 
@@ -107,6 +108,9 @@ def main():
         try:
             print("[3/3] scan:", apply_lighting.call(args.url, "gakultm.scan"))
             print("[3/3] load:", apply_lighting.call(args.url, "gakultm.preset_load", {"name": name}))
+            if args.auto_gain:
+                info = apply_lighting.auto_gain(preset, target, name, args.url)
+                print("[3/3] auto-gain:", json.dumps(info, ensure_ascii=False))
             state = apply_lighting.call(args.url, "gakultm.state")
             print("[3/3] state:", {k: state.get(k) for k in ("version", "tracks", "beams")})
         except Exception as e:  # noqa: BLE001
