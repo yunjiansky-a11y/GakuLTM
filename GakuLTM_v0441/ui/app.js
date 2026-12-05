@@ -1083,6 +1083,7 @@ function renderActorStatus() {
   if (!elements.enabled.checked) elements.enabled.checked = Boolean(actor.enabled)
   elements.label.textContent = '附加光强度 ' + Number(elements.additive.value).toFixed(2)
   const mmdActive = Boolean(actor.mmdMaterials)
+  if (!elements.mmd || !elements.mmdStatus) return
   elements.mmd.checked = mmdActive
   elements.mmdStatus.textContent = mmdActive ? '身体材质已启用（实验）' : '实验功能已停用（默认关闭；摄影棚不支持）'
   elements.mmdRim.disabled = !mmdActive

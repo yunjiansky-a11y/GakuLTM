@@ -145,6 +145,8 @@
           <span class="switch-label">多人独立补光（每个角色一套 Key/Rim 灯，最多 4 人）</span>
         </label>
         <div class="hint" id="actor-multi-status">识别到 0 个角色</div>
+        <!-- MMD 材质实验已停用（引擎侧 AssetBundle 加载不可用），入口隐藏，代码保留 -->
+        <div id="actor-mmd-block" style="display:none">
         <label class="switch actor-switch">
           <input type="checkbox" id="actor-mmd">
           <span class="switch-track"><span class="switch-knob"></span></span>
@@ -157,6 +159,7 @@
         <label class="field"><span class="field-label" id="actor-mmd-ambient-label">MMD 环境光 0.35</span>
           <input id="actor-mmd-ambient" type="range" min="0" max="1" step="0.05" value="0.35">
         </label>
+        </div>
         <label class="field"><span class="field-label" id="actor-additive-label">附加光强度 1.00</span>
           <input id="actor-additive" type="range" min="0" max="4" step="0.05" value="1">
         </label>

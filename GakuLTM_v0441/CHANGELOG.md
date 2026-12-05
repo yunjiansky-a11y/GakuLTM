@@ -1,3 +1,8 @@
+## v0.9.95（未发布：隐藏 MMD 材质入口）
+
+- 引擎侧 AssetBundle 加载不可用（见 0.9.93/0.9.94），MMD 材质入口从面板隐藏（代码保留）。
+- 后续方向：离线 Blender/MMD 管线（Gakumas-PMX-Export 导出模型后按 MMD 流程打光渲染）。
+
 ## v0.9.94（未发布：确认异步请求不完成，非 GC 问题）
 
 - 诊断：`LoadFromFileAsync` 返回的请求对象 `IsAlive=1`（未被 GC），但 `isDone` 恒为 false，

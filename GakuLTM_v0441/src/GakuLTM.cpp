@@ -7131,7 +7131,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.94\"";
+		body += ",\"version\":\"0.9.95\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
@@ -8172,7 +8172,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
 	if (!output) return GAKU_E_INVALID_ARGUMENT;
 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
-		"gakultm", "GakuLTM 灯光台", "0.9.94",
+		"gakultm", "GakuLTM 灯光台", "0.9.95",
 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
 	*output = descriptor;
 	return GAKU_OK;
