@@ -1,0 +1,5 @@
+a930602ee371fab674e2e4053f573ab08174d1d26fc6df1acc5f5b4ee5089fb0  GakuLTM_v0.9.41_refactor/SOURCE/ui/app.js
+a930602ee371fab674e2e4053f573ab08174d1d26fc6df1acc5f5b4ee5089fb0  GakuLTM_v0.9.41_refactor/SOURCE/GakuLTM.UI/app.js
+4a5d35acda103fb39eb58576be59bec7fdd8458d030b06b987195ea4891f3486  GakuLTM_v0.9.41_refactor/SOURCE/build.ps1
+b9cd0c2da073206fb8eb5a54cd4fa55eec1f21ea8ad9351d5437f8f9ae97741b  GakuLTM_v0.9.41_refactor/SOURCE/install.ps1
+206af9cfbca525be2f3154fbca70368ab953121401f7a040f1f654cd0411e69d  GakuLTM_v0.9.41_refactor/SOURCE/UI_HOTFIX_REPORT.md

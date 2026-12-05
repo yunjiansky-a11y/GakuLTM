@@ -1,0 +1,8 @@
+dist/
+build/
+tools/
+GakuLTM.UI/
+*.log
+*.tmp
+*.o
+.zig/

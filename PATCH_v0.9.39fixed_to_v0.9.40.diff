@@ -1,0 +1,145 @@
+--- v0.9.39-fixed/src/GakuLTM.cpp
++++ v0.9.40/src/GakuLTM.cpp
+@@ -1082,6 +1082,7 @@
+ 	std::vector<CreateRequest> g_createQueue;
+ 	std::vector<MoveRequest> g_moveQueue;
+ 	std::vector<int> g_deleteQueue;
++	std::vector<int> g_disableQueue; // 切换预设时，不再使用但保留的自建灯：只关灯不销毁
+ 	int g_createSerial = 0;
+ 	Transport g_transport;
+ 	CameraInfo g_camera;
+@@ -1918,9 +1919,29 @@
+ 		// 优先克隆场景中的真实灯；若 Instantiate API 不可用，则允许走后面的
+ 		// GameObject + Light 创建兜底（需要完整 AddComponent/URP API）。
+ 		if (!g_api.stringNew || !m.getComponent || !g_api.lightTypeObject) return 0;
+-		void* templateGo = nullptr;
++		void* lightOverride = nullptr;
++		void* goOverride = nullptr;
+ 		int templateId = 0;
+ 		std::string templateName;
++		bool reused = false;
++		// 切换预设时优先复用同名自建灯：避免 Destroy 触发的崩溃，也不再受 12 灯上限影响。
++		if (!request.name.empty())
++		{
++			for (const LightInfo& existing : g_lights)
++			{
++				if (!g_createdIds.count(existing.id)) continue;
++				if (existing.name != request.name) continue;
++				if (!existing.component || !IsAlive(existing.component)) continue;
++				lightOverride = existing.component;
++				goOverride = GetGameObject(existing.component);
++				templateId = existing.id;
++				templateName = existing.name;
++				reused = true;
++				Log("[LTM] reuse created light %s id=%d", existing.name.c_str(), existing.id);
++				break;
++			}
++		}
++		void* templateGo = nullptr;
+ 		const LightInfo* best = nullptr;
+ 		int bestScore = -1000;
+ 		bool beamTemplateMissing = false;
+@@ -1972,9 +1993,7 @@
+ 			templateId = best->id;
+ 			templateName = best->name;
+ 		}
+-		void* lightOverride = nullptr;
+-		void* goOverride = nullptr;
+-		if (!templateGo)
++		if (!reused && !templateGo)
+ 		{
+ 			LightInfo sceneTemplate;
+ 			if (FindSceneTemplateLight(sceneTemplate) && sceneTemplate.component)
+@@ -1986,7 +2005,7 @@
+ 				Log("[LTM] template light from scene: %s", templateName.c_str());
+ 			}
+ 		}
+-		if (!templateGo)
++		if (!reused && !templateGo)
+ 		{
+ 			LightInfo fallbackTemplate;
+ 			if (FindTemplateByFindAll(fallbackTemplate) && fallbackTemplate.component)
+@@ -1998,13 +2017,13 @@
+ 				Log("[LTM] template light from findAll: %s", templateName.c_str());
+ 			}
+ 		}
+-		if (!m.instantiate)
++		if (!reused && !m.instantiate)
+ 		{
+ 			templateGo = nullptr;
+ 			templateId = 0;
+ 			templateName.clear();
+ 		}
+-		if (!templateGo)
++		if (!reused && !templateGo)
+ 		{
+ 			// 两种方式并存：完全没有模板时新建，但补上 URP 附加灯组件并继承真实灯的 Layer，
+ 			// 否则会被相机剔除或写属性时崩溃。
+@@ -2247,6 +2266,22 @@
+ 		std::vector<int> deletes;
+ 		deletes.swap(g_deleteQueue);
+ 		for (int id : deletes) DestroyCreatedLightLocked(id);
++
++		std::vector<int> disables;
++		disables.swap(g_disableQueue);
++		for (int id : disables)
++		{
++			for (LightInfo& light : g_lights)
++			{
++				if (light.id != id || !light.component || !IsAlive(light.component)) continue;
++				bool value = false;
++				void* args[]{ &value };
++				InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args);
++				light.enabled = false;
++				Log("[LTM] disable unused created light id=%d", id);
++				break;
++			}
++		}
+ 
+ 		// 一次最多建 2 盏，避免 URP 着色器变体集中加载造成卡顿。
+ 		int createdThisTick = 0;
+@@ -3599,15 +3634,23 @@
+ 				std::lock_guard<std::mutex> lock(g_mutex);
+ 				if (!rig.empty())
+ 				{
+-					// 先清理上一套自建灯，避免重复导入撞上 12 灯上限或同名轨道误绑定。
++					// 切换预设：不销毁旧灯（销毁会崩），按名称复用；多余的自建灯只关掉。
+ 					g_createQueue.clear();
+ 					g_deleteQueue.clear();
+-					for (int id : g_createdIds) g_deleteQueue.push_back(id);
++					std::vector<std::string> keepNames;
++					for (const CreateRequest& request : rig) keepNames.push_back(request.name);
++					for (int id : g_createdIds)
++					{
++						bool keep = false;
++						for (const LightInfo& light : g_lights)
++							if (light.id == id) { keep = std::find(keepNames.begin(), keepNames.end(), light.name) != keepNames.end(); break; }
++						if (!keep) g_disableQueue.push_back(id);
++					}
+ 					const size_t queued = std::min<size_t>(rig.size(), 12);
+ 					for (size_t index = 0; index < queued; ++index)
+ 						g_createQueue.push_back(std::move(rig[index]));
+ 					if (rig.size() > queued) Log("[LTM] preset rig truncated requested=%zu limit=12", rig.size());
+-					Log("[LTM] preset rig queued=%zu oldCreated=%zu", queued, g_createdIds.size());
++					Log("[LTM] preset rig queued=%zu oldCreated=%zu reuse=1", queued, g_createdIds.size());
+ 				}
+ 				if (presetGain > 0.0f) g_gain.store(presetGain, std::memory_order_relaxed);
+ 				if (presetDisableScene) g_sceneOverrideRequest.store(1, std::memory_order_relaxed);
+@@ -3941,7 +3984,7 @@
+ 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+ 	{
+ 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
+-		body += ",\"version\":\"0.9.39\"";
++		body += ",\"version\":\"0.9.40\"";
+ 		{
+ 			std::lock_guard<std::mutex> lock(g_mutex);
+ 			body += ",\"lights\":" + std::to_string(g_lights.size());
+@@ -4347,7 +4390,7 @@
+ 	if (!output) return GAKU_E_INVALID_ARGUMENT;
+ 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
+ 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
+-		"gakultm", "GakuLTM 灯光台", "0.9.39",
++		"gakultm", "GakuLTM 灯光台", "0.9.40",
+ 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
+ 	*output = descriptor;
+ 	return GAKU_OK;

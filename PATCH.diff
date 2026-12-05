@@ -1,0 +1,343 @@
+--- original/src/GakuLTM.cpp
++++ fixed/src/GakuLTM.cpp
+@@ -125,13 +125,14 @@
+ 		bool boolean = false;
+ 		double number = 0.0;
+ 		std::string text;
++		std::string key; // object member name; stored on child nodes to keep recursion well-formed
+ 		std::vector<Json> array;
+-		std::vector<std::pair<std::string, Json>> object;
+-
+-		const Json* Get(const char* key) const
+-		{
+-			if (kind != Object || !key) return nullptr;
+-			for (const auto& entry : object) if (entry.first == key) return &entry.second;
++		std::vector<Json> object;
++
++		const Json* Get(const char* memberName) const
++		{
++			if (kind != Object || !memberName) return nullptr;
++			for (const auto& entry : object) if (entry.key == memberName) return &entry;
+ 			return nullptr;
+ 		}
+ 		double Num(double fallback = 0.0) const { return kind == Number ? number : fallback; }
+@@ -262,7 +263,8 @@
+ 				++cursor;
+ 				Json value;
+ 				if (!Value(value, depth + 1)) return false;
+-				out.object.emplace_back(std::move(key), std::move(value));
++				value.key = std::move(key);
++				out.object.emplace_back(std::move(value));
+ 				Skip();
+ 				if (cursor && *cursor == ',') { ++cursor; continue; }
+ 				if (cursor && *cursor == '}') { ++cursor; return true; }
+@@ -1127,7 +1129,7 @@
+ 	bool ReadActorCenterOnce(Vec3& center);
+ 	bool IsAlive(void* object);
+ 	bool g_safeMode = false;
+-	constexpr float kMaxWrittenIntensity = 40.0f; // 防止 gain 放大后单灯强度过高导致画面过曝
++	constexpr float kMaxWrittenIntensity = 80.0f; // 防止 gain 放大后单灯强度过高导致画面过曝
+ 	constexpr bool kActorLightingEnabled = true; // v0.9.18：人物附加光开放（预设/工具可开）
+ 	constexpr bool kCreateLightEnabled = true;    // v0.5.0：改用 Instantiate 复制已有灯
+ 	std::string g_lastMethod;
+@@ -1913,9 +1915,9 @@
+ 	int CreateLight(const CreateRequest& request, LightInfo* outInfo = nullptr)
+ 	{
+ 		Methods& m = g_api.methods;
+-		// v0.5.0：不再手动 new GameObject + AddComponent（那条路会崩），
+-		// 改为复制场景里一盏已经正常工作的灯（Instantiate），继承图层、URP 灯光数据和阴影设置。
+-		if (!m.instantiate || !g_api.stringNew || !m.getComponent || !g_api.lightTypeObject) return 0;
++		// 优先克隆场景中的真实灯；若 Instantiate API 不可用，则允许走后面的
++		// GameObject + Light 创建兜底（需要完整 AddComponent/URP API）。
++		if (!g_api.stringNew || !m.getComponent || !g_api.lightTypeObject) return 0;
+ 		void* templateGo = nullptr;
+ 		int templateId = 0;
+ 		std::string templateName;
+@@ -1995,6 +1997,12 @@
+ 				g_lights.push_back(std::move(fallbackTemplate));
+ 				Log("[LTM] template light from findAll: %s", templateName.c_str());
+ 			}
++		}
++		if (!m.instantiate)
++		{
++			templateGo = nullptr;
++			templateId = 0;
++			templateName.clear();
+ 		}
+ 		if (!templateGo)
+ 		{
+@@ -2235,35 +2243,35 @@
+ 	// ------------------------------------------------------------ queues
+ 	void ProcessQueuesLocked()
+ 	{
+-		// 一次最多建 2 盏：URP 新灯可能触发着色器变体加载，分批可避免单帧卡死。
++		// 先删除旧的自建灯，再创建新预设灯，避免切换预设时旧灯占满 12 灯上限。
++		std::vector<int> deletes;
++		deletes.swap(g_deleteQueue);
++		for (int id : deletes) DestroyCreatedLightLocked(id);
++
++		// 一次最多建 2 盏，避免 URP 着色器变体集中加载造成卡顿。
+ 		int createdThisTick = 0;
+-		std::vector<CreateRequest> remaining;
+ 		while (!g_createQueue.empty() && createdThisTick < 2)
+ 		{
+ 			CreateRequest request = std::move(g_createQueue.front());
+ 			g_createQueue.erase(g_createQueue.begin());
+ 			if (g_createdIds.size() >= 12)
+ 			{
+-				Log("[LTM] created light limit reached (12)");
+-				break;
++				Log("[LTM] created light limit reached (12), dropping '%s'", request.name.c_str());
++				continue;
+ 			}
+ 			LightInfo created;
+ 			const int id = CreateLight(request, &created);
+ 			if (id)
+ 			{
+ 				g_createdIds.insert(id);
+-				// 直接并入灯列表，避免建灯后再做一次全场景扫描（Live 226 盏扫描会卡住）
+ 				for (const LightInfo& existing : g_lights)
+ 					if (existing.id == id) { created.id = 0; break; }
+ 				if (created.id) g_lights.push_back(std::move(created));
+ 				++g_scanRevision;
+ 				++createdThisTick;
+ 			}
+-		}
+-
+-		std::vector<int> deletes;
+-		deletes.swap(g_deleteQueue);
+-		for (int id : deletes) DestroyCreatedLightLocked(id);
++			else Log("[LTM] queued create failed name='%s' kind='%s'", request.name.c_str(), request.kind.c_str());
++		}
+ 
+ 		std::vector<MoveRequest> moves;
+ 		moves.swap(g_moveQueue);
+@@ -2300,7 +2308,14 @@
+ 			track.component = nullptr;
+ 			track.transform = nullptr;
+ 			const LightInfo* match = nullptr;
+-			for (const LightInfo& light : g_lights) if (light.id == track.id) { match = &light; break; }
++			// Unity instance ID 可能在场景重载后被复用；有名称时必须同时匹配名称。
++			for (const LightInfo& light : g_lights)
++			{
++				if (light.id != track.id) continue;
++				if (!track.name.empty() && light.name != track.name) continue;
++				match = &light;
++				break;
++			}
+ 			if (!match && !track.name.empty())
+ 			{
+ 				for (const LightInfo& light : g_lights)
+@@ -2313,6 +2328,12 @@
+ 			}
+ 			if (!match)
+ 			{
++				static uint64_t lastMissingRevision = 0;
++				if (lastMissingRevision != g_trackRevision)
++				{
++					lastMissingRevision = g_trackRevision;
++					Log("[LTM] track unresolved name='%s' id=%d lights=%zu", track.name.c_str(), track.id, g_lights.size());
++				}
+ 				if (hadBinding)
+ 				{
+ 					UnrootHandle(track.componentHandle);
+@@ -2389,13 +2410,23 @@
+ 				void* args[]{ rgba };
+ 				InvokeOk(track.component, g_api.methods.lightSetColor, args);
+ 			}
++			const bool enabledChanged = !applied.valid || applied.enabled != track.enabled;
++			if (enabledChanged && g_api.methods.behaviourSetEnabled)
++			{
++				bool value = track.enabled;
++				void* args[]{ &value };
++				InvokeOk(track.component, g_api.methods.behaviourSetEnabled, args);
++			}
+ 			const float gain = g_gain.load(std::memory_order_relaxed);
+-			const float scaledIntensity = std::min(track.intensity * gain, kMaxWrittenIntensity);
++			const float scaledIntensity = std::clamp(track.intensity * gain, 0.0f, kMaxWrittenIntensity);
+ 			if ((!applied.valid || fabsf(applied.intensity - scaledIntensity) > 1e-4f) && g_api.methods.lightSetIntensity)
+ 			{
+ 				float value = scaledIntensity;
+ 				void* args[]{ &value };
+ 				InvokeOk(track.component, g_api.methods.lightSetIntensity, args);
++				if (!applied.valid)
++					Log("[LTM] apply track=%s raw=%.2f gain=%.1f written=%.2f",
++						track.name.c_str(), track.intensity, gain, scaledIntensity);
+ 			}
+ 			if ((!applied.valid || fabsf(applied.range - track.range) > 1e-4f) && g_api.methods.lightSetRange)
+ 			{
+@@ -3014,7 +3045,7 @@
+ 			std::sort(track.keys.begin(), track.keys.end(), [](const Key& a, const Key& b) { return a.time < b.time; });
+ 			if (track.keys.size() > 4096) track.keys.resize(4096);
+ 			track.intensity = std::max(0.0f, std::min(100.0f, track.intensity));
+-			track.range = std::max(0.0f, std::min(200.0f, track.range));
++			track.range = std::max(0.1f, std::min(200.0f, track.range));
+ 			track.angle = std::max(1.0f, std::min(179.0f, track.angle));
+ 			parsed.push_back(std::move(track));
+ 			if (parsed.size() >= 64) break;
+@@ -3566,15 +3597,17 @@
+ 			else
+ 			{
+ 				std::lock_guard<std::mutex> lock(g_mutex);
+-				if (!rig.empty() && g_createdIds.size() < 12)
++				if (!rig.empty())
+ 				{
+-					// 有模板就克隆，没有模板 CreateLight 会直接新建灯：无需先扫描
+-					for (CreateRequest& request : rig)
+-					{
+-						if (g_createdIds.size() + g_createQueue.size() >= 12) break;
+-						g_createQueue.push_back(request);
+-					}
+-					Log("[LTM] preset rig queued: %zu", g_createQueue.size());
++					// 先清理上一套自建灯，避免重复导入撞上 12 灯上限或同名轨道误绑定。
++					g_createQueue.clear();
++					g_deleteQueue.clear();
++					for (int id : g_createdIds) g_deleteQueue.push_back(id);
++					const size_t queued = std::min<size_t>(rig.size(), 12);
++					for (size_t index = 0; index < queued; ++index)
++						g_createQueue.push_back(std::move(rig[index]));
++					if (rig.size() > queued) Log("[LTM] preset rig truncated requested=%zu limit=12", rig.size());
++					Log("[LTM] preset rig queued=%zu oldCreated=%zu", queued, g_createdIds.size());
+ 				}
+ 				if (presetGain > 0.0f) g_gain.store(presetGain, std::memory_order_relaxed);
+ 				if (presetDisableScene) g_sceneOverrideRequest.store(1, std::memory_order_relaxed);
+@@ -3586,6 +3619,8 @@
+ 				g_followFlag.store(follow, std::memory_order_relaxed);
+ 				if (previousFollow && !follow) g_restorePose.store(true, std::memory_order_relaxed);
+ 				++g_trackRevision;
++				Log("[LTM] preset loaded tracks=%zu gain=%.1f (applied next tick)", g_tracks.size(),
++					g_gain.load(std::memory_order_relaxed));
+ 				result = "{\"ok\":true,\"follow\":";
+ 				result += follow ? "true" : "false";
+ 				result += ",\"trackRevision\":" + std::to_string(g_trackRevision) + '}';
+@@ -3906,7 +3941,7 @@
+ 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+ 	{
+ 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
+-		body += ",\"version\":\"0.9.38\"";
++		body += ",\"version\":\"0.9.39\"";
+ 		{
+ 			std::lock_guard<std::mutex> lock(g_mutex);
+ 			body += ",\"lights\":" + std::to_string(g_lights.size());
+@@ -4312,7 +4347,7 @@
+ 	if (!output) return GAKU_E_INVALID_ARGUMENT;
+ 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
+ 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
+-		"gakultm", "GakuLTM 灯光台", "0.9.38",
++		"gakultm", "GakuLTM 灯光台", "0.9.39",
+ 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
+ 	*output = descriptor;
+ 	return GAKU_OK;
+
+
+--- original/install.ps1
++++ fixed/install.ps1
+@@ -1,44 +1,64 @@
+-﻿# GakuLTM 安装脚本
+-# 同时支持发布包根目录布局与传统 dist 构建布局。
+-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -PluginsDir "...\GakuLoader\plugins"
+-param(
+-    [string]$PluginsDir = ''
+-)
+-
+-$ErrorActionPreference = 'Stop'
+-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+-
+-# 优先使用包内可直接安装的文件；若不存在，再兼容 dist 构建产物。
+-$packageDll = Join-Path $root 'GakuLTM.dll'
+-$packageUi = Join-Path $root 'GakuLTM.UI'
+-$distDll = Join-Path $root 'dist\GakuLTM.dll'
+-$distUi = Join-Path $root 'dist\GakuLTM.UI'
+-
+-if ((Test-Path -LiteralPath $packageDll -PathType Leaf) -and
+-    (Test-Path -LiteralPath $packageUi -PathType Container)) {
+-    $dll = $packageDll
+-    $ui = $packageUi
+-} elseif ((Test-Path -LiteralPath $distDll -PathType Leaf) -and
+-          (Test-Path -LiteralPath $distUi -PathType Container)) {
+-    $dll = $distDll
+-    $ui = $distUi
+-} else {
+-    throw "找不到可安装文件。已检查：$packageDll / $packageUi，以及 $distDll / $distUi。"
+-}
+-
+-if ([string]::IsNullOrWhiteSpace($PluginsDir)) {
+-    $PluginsDir = Read-Host '请输入游戏 GakuLoader\plugins 目录（例如 E:\学偶\gakumas\GakuLoader\plugins）'
+-}
+-if (-not (Test-Path -LiteralPath $PluginsDir -PathType Container)) {
+-    throw "插件目录不存在：$PluginsDir"
+-}
+-
+-Copy-Item -LiteralPath $dll -Destination (Join-Path $PluginsDir 'GakuLTM.dll') -Force
+-$target = Join-Path $PluginsDir 'GakuLTM.UI'
+-if (Test-Path -LiteralPath $target) {
+-    Remove-Item -LiteralPath $target -Recurse -Force
+-}
+-Copy-Item -LiteralPath $ui -Destination $target -Recurse -Force
+-
+-Write-Host "[+] 已安装到 $PluginsDir" -ForegroundColor Green
+-Write-Host '    请完全退出游戏后重新启动，按 F1 选择 GakuLTM 灯光台。' -ForegroundColor Green
++﻿# GakuLTM 安装脚本
++# 同时支持发布包根目录布局与传统 dist 构建布局。
++# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -PluginsDir "...\GakuLoader\plugins"
++param(
++    [string]$PluginsDir = ''
++)
++
++$ErrorActionPreference = 'Stop'
++$root = Split-Path -Parent $MyInvocation.MyCommand.Path
++
++# 优先使用包内可直接安装的文件；若不存在，再兼容 dist 构建产物。
++$packageDll = Join-Path $root 'GakuLTM.dll'
++$packageUi = Join-Path $root 'GakuLTM.UI'
++$distDll = Join-Path $root 'dist\GakuLTM.dll'
++$distUi = Join-Path $root 'dist\GakuLTM.UI'
++$packagePresets = Join-Path $root 'presets'
++$distPresets = Join-Path $root 'dist\presets'
++
++if ((Test-Path -LiteralPath $packageDll -PathType Leaf) -and
++    (Test-Path -LiteralPath $packageUi -PathType Container)) {
++    $dll = $packageDll
++    $ui = $packageUi
++} elseif ((Test-Path -LiteralPath $distDll -PathType Leaf) -and
++          (Test-Path -LiteralPath $distUi -PathType Container)) {
++    $dll = $distDll
++    $ui = $distUi
++} else {
++    throw "找不到可安装文件。已检查：$packageDll / $packageUi，以及 $distDll / $distUi。"
++}
++
++if ([string]::IsNullOrWhiteSpace($PluginsDir)) {
++    $PluginsDir = Read-Host '请输入游戏 GakuLoader\plugins 目录（例如 E:\学偶\gakumas\GakuLoader\plugins）'
++}
++if (-not (Test-Path -LiteralPath $PluginsDir -PathType Container)) {
++    throw "插件目录不存在：$PluginsDir"
++}
++
++Copy-Item -LiteralPath $dll -Destination (Join-Path $PluginsDir 'GakuLTM.dll') -Force
++$target = Join-Path $PluginsDir 'GakuLTM.UI'
++if (Test-Path -LiteralPath $target) {
++    Remove-Item -LiteralPath $target -Recurse -Force
++}
++Copy-Item -LiteralPath $ui -Destination $target -Recurse -Force
++
++# 预设目录与 DLL 数据目录一致：<plugins>\GakuLTM\presets。
++# 只覆盖同名内置预设，不删除用户自定义预设。
++$presetsSource = $null
++if (Test-Path -LiteralPath $packagePresets -PathType Container) {
++    $presetsSource = $packagePresets
++} elseif (Test-Path -LiteralPath $distPresets -PathType Container) {
++    $presetsSource = $distPresets
++}
++if ($presetsSource) {
++    $presetTarget = Join-Path (Join-Path $PluginsDir 'GakuLTM') 'presets'
++    New-Item -ItemType Directory -Path $presetTarget -Force | Out-Null
++    Get-ChildItem -LiteralPath $presetsSource -File -Filter '*.json' |
++        Copy-Item -Destination $presetTarget -Force
++    Write-Host "[+] 已安装预设到 $presetTarget" -ForegroundColor Green
++} else {
++    Write-Warning '安装包中没有 presets 目录；内置预设不会自动出现。'
++}
++
++Write-Host "[+] 已安装到 $PluginsDir" -ForegroundColor Green
++Write-Host '    请完全退出游戏后重新启动，按 F1 选择 GakuLTM 灯光台。' -ForegroundColor Green
