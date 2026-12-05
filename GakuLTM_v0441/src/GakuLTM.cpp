@@ -536,7 +536,7 @@ namespace
 	void* g_mmdBundle = nullptr;
 	bool g_mmdBundleExtracted = false;
 	int g_mmdSwapOnlyIndex = -1;   // >=0 时只替换该索引的渲染器（分级验证用）
-	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 引擎侧 AssetBundle API 均不可用
+	std::atomic<bool> g_mmdBundleLoadAllowed{ false };   // 引擎侧 AssetBundle API 均不可用（含异步不完成）
 	FnClassFromName g_classFromName = nullptr;
 	FnAssemblyImage g_assemblyImage = nullptr;
 	FnImageName g_imageName = nullptr;
@@ -3136,7 +3136,7 @@ namespace
 		if (pollLogs < 6)
 		{
 			++pollLogs;
-			Log("[LTM] mmd bundle poll: ok=%d done=%d", readOk ? 1 : 0, done ? 1 : 0);
+			Log("[LTM] mmd bundle poll: ok=%d done=%d alive=%d", readOk ? 1 : 0, done ? 1 : 0, IsAlive(g_mmdBundleRequest) ? 1 : 0);
 		}
 		if (!readOk || !done) return;
 		const Invocation result = InvokeEx(g_mmdBundleRequest, getAssetBundle, nullptr);
@@ -3566,7 +3566,7 @@ namespace
 			if (!loggedDisabled)
 			{
 				loggedDisabled = true;
-				Log("[LTM] mmd materials: external bundle loading disabled (engine stubs: LoadFromFile missing, LoadFromMemory crashes, LoadFromFileAsync never completes)");
+				Log("[LTM] mmd materials: external bundle loading disabled (LoadFromFile missing, LoadFromMemory crashes, LoadFromFileAsync never completes; request object stays alive)");
 			}
 		}
 		if (want && have)
@@ -7131,7 +7131,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.93\"";
+		body += ",\"version\":\"0.9.94\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
@@ -8172,7 +8172,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
 	if (!output) return GAKU_E_INVALID_ARGUMENT;
 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
-		"gakultm", "GakuLTM 灯光台", "0.9.93",
+		"gakultm", "GakuLTM 灯光台", "0.9.94",
 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
 	*output = descriptor;
 	return GAKU_OK;

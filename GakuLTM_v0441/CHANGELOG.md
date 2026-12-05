@@ -1,3 +1,10 @@
+## v0.9.94（未发布：确认异步请求不完成，非 GC 问题）
+
+- 诊断：`LoadFromFileAsync` 返回的请求对象 `IsAlive=1`（未被 GC），但 `isDone` 恒为 false，
+  说明本构建的异步 AssetBundle 创建不推进（空实现），排除「对象被回收」假设。
+- GC 句柄在本作会触发 GameAssembly 保护校验（v0.9.45 已记录），因此不采用加句柄方案。
+- 外部加载维持禁用；开启 MMD 材质不会崩溃。
+
 ## v0.9.93（未发布：修复版本字符串误用导致的崩溃）
 
 - 根因：`GameUnityVersion()` 把 `Application.unityVersion`（System.String）当 UnityEngine.Object
