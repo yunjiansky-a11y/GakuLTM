@@ -1090,7 +1090,7 @@ function renderActorStatus() {
   elements.rimLabel.textContent = '轮廓光锐度 ' + Number(elements.rim.value).toFixed(1)
   const mmdActive = Boolean(actor.mmdMaterials)
   elements.mmd.checked = mmdActive
-  elements.mmdStatus.textContent = mmdActive ? '身体材质已启用' : '未启用 · 仅支持单材质槽的身体网格'
+  elements.mmdStatus.textContent = mmdActive ? '身体材质已启用（实验）' : '实验功能已停用（默认关闭；摄影棚不支持）'
   elements.mmdRim.disabled = !mmdActive
   elements.mmdAmbient.disabled = !mmdActive
   const actorCount = Number(actor.actorCount ?? 0)

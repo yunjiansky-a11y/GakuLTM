@@ -1994,9 +1994,8 @@ namespace
 	std::atomic<bool> g_mmdMaterialsOn{ false };          // 实际生效状态（主线程发布）
 	struct MmdSwapEntry
 	{
-		void* renderer;
-		void* original;
-		void* replacement;
+		void* material;      // 被改写 shader 的共享材质
+		void* originalShader;
 	};
 	std::vector<MmdSwapEntry> g_mmdSwapped;
 	int g_mmdSceneHandle = 0;
@@ -3095,6 +3094,8 @@ namespace
 		ExtractShaderFromBundle(bundle);
 	}
 
+	std::string GameUnityVersion();
+
 	// AssetBundle 必须与游戏 Unity 版本一致，否则加载 shader 会直接崩。
 	// 读 bundle 头里的 UnityFS 版本串（如 6000.0.77f1）与运行版本比对。
 	std::string GameUnityVersion();
@@ -3423,17 +3424,15 @@ namespace
 
 	void RestoreMmdMaterials()
 	{
+		static void* setShader = nullptr;
+		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
 		for (auto& entry : g_mmdSwapped)
 		{
-			bool detached = !IsAlive(entry.renderer);
-			if (!detached && IsAlive(entry.original))
-			{
-				void* args[]{ entry.original };
-				detached = InvokeOk(entry.renderer, g_api.methods.rendererSetSharedMaterial, args);
-			}
-			if (detached) DestroyGameObject(entry.replacement);
+			if (!IsAlive(entry.material) || !IsAlive(entry.originalShader)) continue;
+			void* args[]{ entry.originalShader };
+			InvokeOk(entry.material, setShader, args);
 		}
-		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu)", g_mmdSwapped.size());
+		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu materials)", g_mmdSwapped.size());
 		g_mmdSwapped.clear();
 		g_mmdSceneHandle = 0;
 		g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
@@ -3443,120 +3442,67 @@ namespace
 	void ApplyMmdMaterials()
 	{
 		RestoreMmdMaterials();
-		// 审计结论：把蒙皮网格材质换成游戏内 shader（Environment/Ground 等）会在首帧渲染崩溃，
-		// 因此没有 bundle shader 时直接跳过，绝不回退到游戏 shader。
 		if (!g_mmdBundleShader)
 		{
 			if (!g_mmdBundleLoadAllowed.load(std::memory_order_relaxed))
 			{
 				Log("[LTM] mmd materials: disabled (bundle loading off)");
 				g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-				g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
 				return;
 			}
-			// bundle 还在异步加载：保持请求，等下一次重试；加载失败才放弃。
-			if (g_mmdBundleRequest || !g_mmdBundleTried)
-			{
-				Log("[LTM] mmd materials: waiting for bundle shader");
-				return;
-			}
+			if (g_mmdBundleRequest || !g_mmdBundleTried) { Log("[LTM] mmd materials: waiting for bundle shader"); return; }
 			Log("[LTM] mmd materials: skipped (no bundle shader)");
 			g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-			g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
 			return;
 		}
 		void* actor = g_actorPointer.load(std::memory_order_relaxed);
 		if (!actor || !IsAlive(actor)) { Log("[LTM] mmd materials: no actor"); return; }
 		void* shader = ResolveMmdShader();
-		if (!shader) { Log("[LTM] mmd materials: URP lit shader not found"); return; }
-		if (!g_api.methods.materialCtor || !g_api.methods.rendererSetSharedMaterial) return;
+		if (!IsAlive(shader)) { Log("[LTM] mmd materials: shader unavailable"); return; }
+
+		static void* getMaterials = nullptr;
+		static void* getShader = nullptr;
+		static void* setShader = nullptr;
+		static void* hasProperty = nullptr;
+		if (!getMaterials) getMaterials = Method(g_api.rendererClass, "get_sharedMaterials", 0);
+		if (!getShader) getShader = Method(g_api.materialClass, "get_shader", 0);
+		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
+		if (!hasProperty) hasProperty = Method(g_api.materialClass, "HasProperty", 1);
+		if (!getMaterials || !getShader || !setShader) { Log("[LTM] mmd materials: api missing"); return; }
 
 		std::vector<void*> renderers;
 		CollectActorRenderers(actor, renderers);
-		if (renderers.empty()) { Log("[LTM] mmd materials: no renderers"); return; }
-
-		static void* getMainTexture = nullptr;
-		static void* getColor = nullptr;
-		if (!getMainTexture && g_api.materialClass) getMainTexture = Method(g_api.materialClass, "get_mainTexture", 0);
-		if (!getColor && g_api.materialClass) getColor = Method(g_api.materialClass, "get_color", 0);
-
 		int swapped = 0;
-		int visited = -1;
-		for (void* renderer : renderers)
+		for (size_t index = 0; index < renderers.size(); ++index)
 		{
-			++visited;
-			if (g_mmdSwapOnlyIndex >= 0 && visited != g_mmdSwapOnlyIndex) continue;
-			if (swapped >= 8) break;
-			Log("[LTM] mmd swap renderer[%d] %p", visited, renderer);
+			void* renderer = renderers[index];
 			if (!IsAlive(renderer)) continue;
-			static void* getMaterial = Method(g_api.rendererClass, "get_sharedMaterial", 0);
-			const Invocation original = InvokeEx(renderer, getMaterial, nullptr);
-			void* originalMaterial = original.ok ? original.value : nullptr;
-			if (!IsAlive(originalMaterial) || !GetName(originalMaterial).starts_with("m_bdy")) continue;
-			static void* getTexture = StringPropertyMethod(g_api.materialClass, "GetTexture", 1);
-			static void* setTexture = StringPropertyMethod(g_api.materialClass, "SetTexture", 2);
-			void* texture = getMainTexture ? InvokeEx(originalMaterial, getMainTexture, nullptr).value : nullptr;
-			if (!IsAlive(texture) && getTexture && g_api.stringNew)
+			const Invocation slots = InvokeEx(renderer, getMaterials, nullptr);
+			if (!slots.ok || !slots.value || !g_api.arrayLength) continue;
+			const auto count = g_api.arrayLength(slots.value);
+			if (count == 0 || count > 16) continue;
+			void** items = reinterpret_cast<void**>(static_cast<char*>(slots.value) + 0x20);
+			for (uintptr_t slot = 0; slot < count; ++slot)
 			{
-				for (const char* property : { "_MainTex", "_BaseMap", "_BaseColorMap", "_BaseColorTex", "_BaseTex", "_AlbedoMap", "_ColorTex" })
-				{
-					void* text = g_api.stringNew(property);
-					if (!text) continue;
-					void* args[]{ text };
-					const Invocation result = InvokeEx(originalMaterial, getTexture, args);
-					if (!result.ok || !IsAlive(result.value)) continue;
-					texture = result.value;
-					Log("[LTM] mmd swap[%d]: base texture property %s", visited, property);
-					break;
-				}
+				void* material = items[slot];
+				if (!IsAlive(material)) continue;
+				const std::string name = GetName(material);
+				if (!name.starts_with("m_bdy")) continue;
+				void* originalShader = InvokeEx(material, getShader, nullptr).value;
+				if (!IsAlive(originalShader)) continue;
+				if (originalShader == shader) continue;
+				void* args[]{ shader };
+				if (!InvokeOk(material, setShader, args)) { Log("[LTM] mmd material[%zu]: set_shader failed", slot); continue; }
+				UpdateMmdMaterialParameters(material);
+				g_mmdSwapped.push_back({ material, originalShader });
+				++swapped;
 			}
-			if (!IsAlive(texture))
-			{
-				Log("[LTM] mmd swap[%d]: body base texture unavailable", visited);
-				continue;
-			}
-
-
-			if (!IsAlive(shader)) { Log("[LTM] mmd swap[%d]: shader dead", visited); continue; }
-			void* material = g_api.objectNew(g_api.materialClass);
-			if (!material) { Log("[LTM] mmd swap[%d]: objectNew fail", visited); continue; }
-			void* ctorArgs[]{ shader };
-			if (!InvokeOk(material, g_api.methods.materialCtor, ctorArgs))
-			{
-				Log("[LTM] mmd swap[%d]: material ctor fail", visited);
-				continue;
-			}
-
-			Color tint{ 1, 1, 1, 1 };
-			if (getColor) ReadColor(getColor, originalMaterial, tint);
-			static void* setColor = StringPropertyMethod(g_api.materialClass, "SetColor", 2);
-			void* colorName = g_api.stringNew ? g_api.stringNew("_Color") : nullptr;
-			void* colorArgs[]{ colorName, &tint };
-			void* textureName = g_api.stringNew ? g_api.stringNew("_MainTex") : nullptr;
-			void* textureArgs[]{ textureName, texture };
-			const bool colorSet = colorName && InvokeOk(material, setColor, colorArgs);
-			const bool textureSet = textureName && InvokeOk(material, setTexture, textureArgs);
-			const bool paramsSet = UpdateMmdMaterialParameters(material);
-			if (!colorSet || !textureSet || !paramsSet)
-			{
-				Log("[LTM] mmd swap[%d]: setup color=%d texture=%d params=%d methods=%p/%p", visited, colorSet, textureSet, paramsSet, setColor, setTexture);
-				DestroyGameObject(material);
-				continue;
-			}
-			void* args[]{ material };
-			if (!InvokeOk(renderer, g_api.methods.rendererSetSharedMaterial, args))
-			{
-				DestroyGameObject(material);
-				continue;
-			}
-			g_mmdSwapped.push_back({ renderer, originalMaterial, material });
-			++swapped;
 		}
 		g_mmdSceneHandle = g_lastActiveSceneHandle;
 		g_mmdMaterialsOn.store(!g_mmdSwapped.empty(), std::memory_order_relaxed);
-		if (!g_mmdSwapped.empty()) UpdateMmdLightingGlobals();
 		if (g_mmdSwapped.empty()) g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-		Log("[LTM] mmd materials swapped=%zu shader=%p", g_mmdSwapped.size(), shader);
+		else UpdateMmdLightingGlobals();
+		Log("[LTM] mmd materials swapped=%d renderers=%zu", swapped, renderers.size());
 	}
 
 	void MaintainMmdMaterials()
@@ -3585,7 +3531,7 @@ namespace
 			{
 				lastGlobals = now;
 				UpdateMmdLightingGlobals();
-				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.replacement);
+				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.material);
 			}
 			return;
 		}
@@ -6874,19 +6820,24 @@ namespace
 		AddVectoredExceptionHandler(1, CrashLogger);
 		g_host = host;
 		{
+			const std::wstring dir = ModuleDirectory();
+			g_assetsDir = dir + L"GakuLTM.UI";
+			g_dataDir = dir + L"GakuLTM";
+		}
+		{
 			char safe[8]{};
 			const DWORD length = GetEnvironmentVariableA("GAKULTM_SAFE_MODE", safe, sizeof(safe));
 			g_safeMode = length > 0 && safe[0] == '1';
 			if (g_safeMode) Log("[LTM] safe mode: actor lighting and markers disabled");
 			{
 				char mmd[8]{};
-				g_mmdExperimental = GetEnvironmentVariableA("GAKULTM_MMD_EXPERIMENTAL", mmd, sizeof(mmd)) > 0 && mmd[0] == '1';
+				const bool envFlag = GetEnvironmentVariableA("GAKULTM_MMD_EXPERIMENTAL", mmd, sizeof(mmd)) > 0 && mmd[0] == '1';
+				std::error_code fileError;
+				const bool fileFlag = std::filesystem::exists(std::filesystem::path(g_dataDir + L"\\mmd.experimental"), fileError);
+				g_mmdExperimental = envFlag || fileFlag;
 				Log("[LTM] mmd experimental=%d", g_mmdExperimental ? 1 : 0);
 			}
 		}
-		const std::wstring dir = ModuleDirectory();
-		g_assetsDir = dir + L"GakuLTM.UI";
-		g_dataDir = dir + L"GakuLTM";
 		g_presetDir = g_dataDir + L"\\presets";
 		if (host && host->registerService)
 		{
@@ -7134,7 +7085,7 @@ namespace
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
-		body += ",\"version\":\"0.9.88\"";
+		body += ",\"version\":\"0.9.89\"";
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			body += ",\"lights\":" + std::to_string(g_lights.size());
