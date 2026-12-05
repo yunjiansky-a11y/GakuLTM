@@ -160,13 +160,7 @@
         <label class="field"><span class="field-label" id="actor-additive-label">附加光强度 1.00</span>
           <input id="actor-additive" type="range" min="0" max="4" step="0.05" value="1">
         </label>
-        <label class="field"><span class="field-label" id="actor-strength-label">Toon 打光强度 1.00</span>
-          <input id="actor-strength" type="range" min="0" max="2" step="0.05" value="1">
-        </label>
-        <label class="field"><span class="field-label" id="actor-rim-label">轮廓光锐度 3.0</span>
-          <input id="actor-rim" type="range" min="0.1" max="12" step="0.1" value="3">
-        </label>
-        <div class="hint">开启后 GakuLTM 会新建一套高优先级人物光照 Volume（GakuMotion 方案）：写入 lightColor、阴影色、附加色与轮廓色（主光/轮廓角度保持游戏原生，避免发束过渡）。附加光强度控制场景实时灯对人物的叠加（0=完全切断）。多人模式下 Volume 参数仍是全局共享，独立的是每个角色身边那套 Key/Rim 灯。关闭/复位会恢复原生打光。</div>
+        <div class="hint">开启后 GakuLTM 会新建一套高优先级人物光照 Volume：只覆盖阴影倍率（shadeColorMultiply），基色/轮廓色/主光角度全部保持游戏原生，避免发束断层。附加光强度控制阴影提亮幅度。多人模式下 Volume 参数全局共享，独立的是每个角色身边那套 Key/Rim 灯。MMD 材质为实验功能，默认停用（需 GAKULTM_MMD_EXPERIMENTAL=1）；启用后用自定义受光 shader 接管人物，再调轮廓光与环境光。关闭/复位会恢复原生打光。</div>
         <div class="modal-actions">
           <button id="actor-stop" class="btn btn-danger">停止接管</button>
           <button id="actor-apply" class="btn btn-primary">应用</button>

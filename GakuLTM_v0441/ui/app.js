@@ -1060,10 +1060,6 @@ function actorElements() {
     enabled: document.getElementById('actor-enabled'),
     additive: document.getElementById('actor-additive'),
     label: document.getElementById('actor-additive-label'),
-    strength: document.getElementById('actor-strength'),
-    strengthLabel: document.getElementById('actor-strength-label'),
-    rim: document.getElementById('actor-rim'),
-    rimLabel: document.getElementById('actor-rim-label'),
     multi: document.getElementById('actor-multi'),
     multiStatus: document.getElementById('actor-multi-status'),
     mmd: document.getElementById('actor-mmd'),
@@ -1086,8 +1082,6 @@ function renderActorStatus() {
   }
   if (!elements.enabled.checked) elements.enabled.checked = Boolean(actor.enabled)
   elements.label.textContent = '附加光强度 ' + Number(elements.additive.value).toFixed(2)
-  elements.strengthLabel.textContent = 'Toon 打光强度 ' + Number(elements.strength.value).toFixed(2)
-  elements.rimLabel.textContent = '轮廓光锐度 ' + Number(elements.rim.value).toFixed(1)
   const mmdActive = Boolean(actor.mmdMaterials)
   elements.mmd.checked = mmdActive
   elements.mmdStatus.textContent = mmdActive ? '身体材质已启用（实验）' : '实验功能已停用（默认关闭；摄影棚不支持）'
@@ -1108,8 +1102,6 @@ function openActorDialog() {
   elements.background.classList.remove('hidden')
   elements.enabled.checked = Boolean(state.actor && state.actor.enabled)
   elements.additive.value = Number((state.actor && state.actor.additive) ?? 1)
-  elements.strength.value = Number((state.actor && state.actor.strength) ?? 1)
-  elements.rim.value = Number((state.actor && state.actor.rimPower) ?? 3)
   elements.multi.checked = Boolean(state.actor && state.actor.multi)
   renderActorStatus()
 }
@@ -1121,8 +1113,9 @@ function closeActorDialog() {
 async function applyActorLighting(enabled) {
   const elements = actorElements()
   const additive = Number(elements.additive.value) || 0
-  const strength = Number(elements.strength.value) || 0
-  const rimPower = Number(elements.rim.value) || 3
+  // toon 强度与轮廓锐度已不再写入人物（只覆盖阴影倍率），固定默认值
+  const strength = 1
+  const rimPower = 3
   try {
     await request('lighting.actor', { enabled, additive, strength, rimPower })
     state.actor = { ...state.actor, enabled, additive, strength, rimPower }
