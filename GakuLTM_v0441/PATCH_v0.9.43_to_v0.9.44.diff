@@ -1,0 +1,79 @@
+--- v0.9.43-hotfix1/src/GakuLTM.cpp
++++ v0.9.44/src/GakuLTM.cpp
+@@ -1091,6 +1091,7 @@
+ 	std::atomic<bool> g_actorEnabledRequest{ false };
+ 	std::atomic<float> g_actorAdditiveRequest{ 1.0f };
+ 	std::atomic<bool> g_actorRestoreRequest{ false };
++	std::atomic<bool> g_actorResolveRequest{ false };
+ 	std::atomic<bool> g_keyboardEnabled{ false };
+ 	std::atomic<int> g_selectedTrackId{ 0 };
+ 	std::atomic<int> g_keyboardRevision{ 0 };
+@@ -1730,8 +1731,11 @@
+ 			g_actorRestoreRequest.store(false, std::memory_order_relaxed);
+ 			return;
+ 		}
++		if (g_actorResolveRequest.exchange(false, std::memory_order_relaxed))
++			g_actor.nextResolve = std::chrono::steady_clock::time_point{};
+ 		const auto now = std::chrono::steady_clock::now();
+-		// 无论上次是否找到，都按 5 秒节流；否则解析失败时会每帧遍历整个场景。
++		// Actor 状态只允许在渲染回调（或无渲染钩子的 Tick 回退路径）访问。
++		// 面板线程只设置 g_actorResolveRequest，不直接触碰 nextResolve / g_actor。
+ 		if (now < g_actor.nextResolve) return;
+ 		g_actor.nextResolve = now + std::chrono::seconds(5);
+ 		ResolveActorLighting();
+@@ -3598,7 +3602,7 @@
+ 			g_actorEnabledRequest.store(enabled, std::memory_order_relaxed);
+ 			g_actorAdditiveRequest.store(additive, std::memory_order_relaxed);
+ 			if (!enabled) g_actorRestoreRequest.store(true, std::memory_order_relaxed);
+-			else g_actor.nextResolve = std::chrono::steady_clock::time_point{};
++			else g_actorResolveRequest.store(true, std::memory_order_relaxed);
+ 			result = "{\"ok\":true}";
+ 			}
+ 		}
+@@ -3702,7 +3706,7 @@
+ 						? std::clamp(static_cast<float>(actorJson->Get("additive")->Num(2.0)), 0.0f, 8.0f) : 2.0f;
+ 					g_actorEnabledRequest.store(actorEnabled, std::memory_order_relaxed);
+ 					g_actorAdditiveRequest.store(additive, std::memory_order_relaxed);
+-					g_actor.nextResolve = std::chrono::steady_clock::time_point{};
++					g_actorResolveRequest.store(true, std::memory_order_relaxed);
+ 					Log("[LTM] preset actor lighting enabled=%d additive=%.2f", actorEnabled ? 1 : 0, additive);
+ 				}
+ 				if (const Json* gainJson = parsed.Get("gain"))
+@@ -3865,6 +3869,7 @@
+ 			ApplyStaticsLocked();
+ 			if (g_follow) ApplyPoseLocked(false);
+ 		}
++		MaintainActorLighting();
+ 		ApplyActorLightingWrites();
+ 	}
+ 
+@@ -4104,7 +4109,7 @@
+ 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+ 	{
+ 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
+-		body += ",\"version\":\"0.9.43\"";
++		body += ",\"version\":\"0.9.44\"";
+ 		{
+ 			std::lock_guard<std::mutex> lock(g_mutex);
+ 			body += ",\"lights\":" + std::to_string(g_lights.size());
+@@ -4452,9 +4457,9 @@
+ 		}
+ 		ApplyKeyboardMovement(deltaTime > 0.0f ? deltaTime : 0.016f);
+ 		EnforceSceneOverride();
+-		MaintainActorLighting();
+ 		MaintainMarkers();
+-		if (RenderFrameHookActive()) return; // 渲染帧回调里应用，保证在游戏导演更新之后
++		if (RenderFrameHookActive()) return; // Actor 状态由 RenderFrame 回调独占维护
++		MaintainActorLighting(); // 无可用渲染钩子时，Tick 作为唯一回退执行路径
+ 		{
+ 			std::lock_guard<std::mutex> lock(g_mutex);
+ 			ApplyStaticsLocked();
+@@ -4519,7 +4524,7 @@
+ 	if (!output) return GAKU_E_INVALID_ARGUMENT;
+ 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
+ 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
+-		"gakultm", "GakuLTM 灯光台", "0.9.43",
++		"gakultm", "GakuLTM 灯光台", "0.9.44",
+ 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
+ 	*output = descriptor;
+ 	return GAKU_OK;

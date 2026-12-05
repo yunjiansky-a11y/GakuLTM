@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GakuLTM 灯光台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span class="brand-name">GakuLTM</span>
+      <span class="brand-sub">灯光台</span>
+    </div>
+    <div id="motion-pill" class="pill pill-off">GakuMotion 未连接</div>
+    <label class="switch" title="开启后按 GakuMotion 播放时间驱动灯光">
+      <input type="checkbox" id="follow">
+      <span class="switch-track"><span class="switch-knob"></span></span>
+      <span class="switch-label">跟随时间轴</span>
+    </label>
+    <label class="switch" title="在灯的位置显示一个小球，便于辨认灯位">
+      <input type="checkbox" id="show-markers">
+      <span class="switch-track"><span class="switch-knob"></span></span>
+      <span class="switch-label">显示灯位</span>
+    </label>
+    <label class="switch" title="关闭 Live 自带的演出灯，让 GakuLTM 的灯主导；关掉开关即恢复">
+      <input type="checkbox" id="scene-lights">
+      <span class="switch-track"><span class="switch-knob"></span></span>
+      <span class="switch-label">接管场景灯</span>
+    </label>
+    <label class="switch" title="压低场景环境光（烘焙 GI 的补充亮度），让实时灯更突出">
+      <input type="checkbox" id="ambient-dim">
+      <span class="switch-track"><span class="switch-knob"></span></span>
+      <span class="switch-label">压暗环境光</span>
+    </label>
+    <label class="switch" title="Ctrl+方向键移动选中灯，Ctrl+PageUp/PageDown 升降，Shift 加速">
+      <input type="checkbox" id="keyboard-toggle">
+      <span class="switch-track"><span class="switch-knob"></span></span>
+      <span class="switch-label">键盘控制</span>
+    </label>
+    <button id="btn-flash" class="btn" title="灯组里所有灯白色高亮 2 秒，用来确认灯光是否生效">试亮</button>
+    <label class="gain-field" title="整体亮度倍率：预设里的强度会乘以这个值">亮度×
+      <input id="gain" type="number" min="0.1" max="200" step="1" value="10">
+    </label>
+    <label class="gain-field" title="自建灯数量软上限（4~32），超过的预设灯会被跳过">灯上限
+      <input id="light-limit" type="number" min="4" max="32" step="1" value="24">
+    </label>
+    <div class="spacer"></div>
+    <button id="btn-actor" class="btn" title="接管人物附加光（additiveLightScale），让自建灯更明显照到人物">人物打光</button>
+    <button id="btn-presets" class="btn">预设</button>
+    <button id="btn-rescan" class="btn">重新扫描</button>
+    <button id="btn-reset" class="btn btn-danger">复位</button>
+  </header>
+
+  <div class="layout">
+    <aside class="side">
+      <div class="side-head">
+        <input id="search" class="search" placeholder="搜索灯光名称 / 路径" autocomplete="off">
+        <span id="light-count" class="count">0</span>
+      </div>
+      <div class="side-actions">
+        <button id="btn-create" class="btn btn-primary">＋ 新建灯光</button>
+        <span class="side-tip">自建灯可移动，可删除</span>
+      </div>
+      <div id="light-list" class="light-list"></div>
+      <div class="side-foot" id="scan-note">正在扫描场景灯光…</div>
+    </aside>
+
+    <main class="main">
+      <div class="main-head">
+        <h2>灯组</h2>
+        <span id="track-hint" class="hint">从左侧把场景灯光加入灯组，然后在下方时间轴打关键帧</span>
+      </div>
+      <div id="track-list" class="track-list"></div>
+      <div id="move-strip" class="move-strip hidden">
+        <span class="title">移动选中灯</span>
+        <label class="field"><span class="field-label">X</span><input id="move-x" type="number" step="0.1"></label>
+        <label class="field"><span class="field-label">Y</span><input id="move-y" type="number" step="0.1"></label>
+        <label class="field"><span class="field-label">Z</span><input id="move-z" type="number" step="0.1"></label>
+        <label class="field"><span class="field-label">步长</span>
+          <select id="move-step">
+            <option value="0.1">0.1 m</option>
+            <option value="0.5" selected>0.5 m</option>
+            <option value="1">1 m</option>
+            <option value="2">2 m</option>
+          </select>
+        </label>
+        <button id="move-to-camera" class="btn" title="把灯放到镜头正前方 6 米并对准镜头方向">移到视野中心</button>
+        <label class="field rig-field" title="整组自建灯以镜头前方这个距离为中心重新摆放"><span class="field-label">灯组距离</span>
+          <input id="rig-distance" type="number" step="0.5" min="1" max="40" value="6">
+        </label>
+        <button id="rig-align" class="btn" title="把整组自建灯重新框到镜头前方">灯组对准镜头</button>
+        <button id="rig-actor" class="btn btn-primary" title="识别人物，把整组自建灯围到人物周围">灯组对准人物</button>
+        <div class="move-buttons">
+          <button class="btn btn-icon" data-axis="x" data-dir="-1">X−</button>
+          <button class="btn btn-icon" data-axis="x" data-dir="1">X＋</button>
+          <button class="btn btn-icon" data-axis="y" data-dir="-1">Y−</button>
+          <button class="btn btn-icon" data-axis="y" data-dir="1">Y＋</button>
+          <button class="btn btn-icon" data-axis="z" data-dir="-1">Z−</button>
+          <button class="btn btn-icon" data-axis="z" data-dir="1">Z＋</button>
+        </div>
+        <span id="move-hint" class="hint"></span>
+        <span class="hint" id="keyboard-hint">键盘：Ctrl+方向键 X/Z，Ctrl+PageUp/Down 升降，Shift 加速</span>
+      </div>
+      <div id="key-editor" class="key-editor hidden"></div>
+    </main>
+  </div>
+
+  <footer class="timeline">
+    <div class="tl-bar">
+      <button id="tl-add" class="btn btn-primary">在播放头打点</button>
+      <button id="tl-capture" class="btn">抓当前值</button>
+      <button id="tl-delete" class="btn">删除关键帧</button>
+      <div class="tl-clock">
+        <span id="tl-time" class="mono">00:00.000</span>
+        <span class="tl-sep">/</span>
+        <span id="tl-duration" class="mono dim">00:00.000</span>
+      </div>
+      <div class="spacer"></div>
+      <span class="tl-zoom-label">缩放</span>
+      <button id="tl-zoom-out" class="btn btn-icon">−</button>
+      <button id="tl-zoom-in" class="btn btn-icon">＋</button>
+      <button id="tl-fit" class="btn">适配</button>
+    </div>
+    <canvas id="tl-canvas"></canvas>
+  </footer>
+
+  <div id="actor-backdrop" class="modal-backdrop hidden">
+    <div class="modal modal-small">
+      <div class="modal-head">
+        <h3>人物打光</h3>
+        <button id="actor-close" class="btn btn-icon">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint" id="actor-status">读取中…</div>
+        <label class="switch actor-switch">
+          <input type="checkbox" id="actor-enabled">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+          <span class="switch-label">接管人物附加光（让场景灯/自建灯照到人物）</span>
+        </label>
+        <label class="switch actor-switch">
+          <input type="checkbox" id="actor-multi">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+          <span class="switch-label">多人独立补光（每个角色一套 Key/Rim 灯，最多 4 人）</span>
+        </label>
+        <div class="hint" id="actor-multi-status">识别到 0 个角色</div>
+        <label class="switch actor-switch">
+          <input type="checkbox" id="actor-mmd">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+          <span class="switch-label">MMD 材质（实验：自定义受光 shader，切换场景后需重新开启）</span>
+        </label>
+        <div class="hint" id="actor-mmd-status">未启用</div>
+        <label class="field"><span class="field-label" id="actor-mmd-rim-label">MMD 轮廓光 0.80</span>
+          <input id="actor-mmd-rim" type="range" min="0" max="3" step="0.05" value="0.8">
+        </label>
+        <label class="field"><span class="field-label" id="actor-mmd-ambient-label">MMD 环境光 0.35</span>
+          <input id="actor-mmd-ambient" type="range" min="0" max="1" step="0.05" value="0.35">
+        </label>
+        <label class="field"><span class="field-label" id="actor-additive-label">附加光强度 1.00</span>
+          <input id="actor-additive" type="range" min="0" max="4" step="0.05" value="1">
+        </label>
+        <label class="field"><span class="field-label" id="actor-strength-label">Toon 打光强度 1.00</span>
+          <input id="actor-strength" type="range" min="0" max="2" step="0.05" value="1">
+        </label>
+        <label class="field"><span class="field-label" id="actor-rim-label">轮廓光锐度 3.0</span>
+          <input id="actor-rim" type="range" min="0.1" max="12" step="0.1" value="3">
+        </label>
+        <div class="hint">开启后 GakuLTM 会新建一套高优先级人物光照 Volume（GakuMotion 方案）：写入 lightColor、阴影色、附加色与轮廓色（主光/轮廓角度保持游戏原生，避免发束过渡）。附加光强度控制场景实时灯对人物的叠加（0=完全切断）。多人模式下 Volume 参数仍是全局共享，独立的是每个角色身边那套 Key/Rim 灯。关闭/复位会恢复原生打光。</div>
+        <div class="modal-actions">
+          <button id="actor-stop" class="btn btn-danger">停止接管</button>
+          <button id="actor-apply" class="btn btn-primary">应用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="create-backdrop" class="modal-backdrop hidden">
+    <div class="modal modal-small">
+      <div class="modal-head">
+        <h3>新建灯光</h3>
+        <button id="create-close" class="btn btn-icon">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="create-grid">
+          <label class="field"><span class="field-label">类型</span>
+            <select id="create-kind">
+              <option value="spot" selected>聚光灯（Spot）</option>
+              <option value="point">点光（Point）</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">颜色</span><input id="create-color" type="color" value="#ffe9c4"></label>
+          <label class="field"><span class="field-label">强度</span><input id="create-intensity" type="number" step="0.1" value="3"></label>
+          <label class="field"><span class="field-label">范围</span><input id="create-range" type="number" step="1" value="16"></label>
+          <label class="field"><span class="field-label">聚光角</span><input id="create-angle" type="number" step="1" value="45"></label>
+          <label class="field"><span class="field-label">放置</span>
+            <select id="create-place">
+              <option value="camera" selected>镜头前（推荐）</option>
+              <option value="beside">选中灯旁边</option>
+              <option value="manual">手动坐标</option>
+            </select>
+          </label>
+        </div>
+        <div id="create-manual" class="create-grid hidden">
+          <label class="field"><span class="field-label">X</span><input id="create-x" type="number" step="0.1" value="0"></label>
+          <label class="field"><span class="field-label">Y</span><input id="create-y" type="number" step="0.1" value="6"></label>
+          <label class="field"><span class="field-label">Z</span><input id="create-z" type="number" step="0.1" value="-5"></label>
+        </div>
+        <div class="hint" id="create-hint">「镜头前」会放在当前相机前方；找不到相机会自动贴着场景里的灯生成，不会再落到原点。</div>
+        <div class="hint">新建的灯会出现在左侧列表并自动加入灯组；放下后可用「移动」条继续摆位。</div>
+        <div class="modal-actions">
+          <button id="create-cancel" class="btn">取消</button>
+          <button id="create-confirm" class="btn btn-primary">新建</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>灯光预设</h3>
+        <button id="modal-close" class="btn btn-icon">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="preset-save">
+          <input id="preset-name" class="search" placeholder="预设名（例如：副歌爆闪）" maxlength="48">
+          <button id="preset-save" class="btn btn-primary">保存当前灯组</button>
+        </div>
+        <div id="preset-list" class="preset-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

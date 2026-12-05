@@ -1,0 +1,343 @@
+--- v0.9.40/src/GakuLTM.cpp
++++ v0.9.41/src/GakuLTM.cpp
+@@ -1072,6 +1072,15 @@
+ 		double speed = 1;
+ 	};
+ 
++	struct RetiredLightHandles
++	{
++		void* component = nullptr;
++		void* transform = nullptr;
++		uint32_t componentHandle = 0;
++		uint32_t transformHandle = 0;
++		int releaseAfterTick = 0;
++	};
++
+ 	std::mutex g_mutex;
+ 	std::vector<LightInfo> g_lights;
+ 	std::vector<Track> g_tracks;
+@@ -1083,6 +1092,7 @@
+ 	std::vector<MoveRequest> g_moveQueue;
+ 	std::vector<int> g_deleteQueue;
+ 	std::vector<int> g_disableQueue; // 切换预设时，不再使用但保留的自建灯：只关灯不销毁
++	std::vector<RetiredLightHandles> g_retiredLightHandles; // Destroy 延迟完成前继续持有托管根
+ 	int g_createSerial = 0;
+ 	Transport g_transport;
+ 	CameraInfo g_camera;
+@@ -1941,11 +1951,30 @@
+ 				break;
+ 			}
+ 		}
++
++		// 若新预设的灯名与旧预设不同，复用上一组已禁用的自建灯。
++		// 这样从 12 灯舞台切到另一组灯名时，不会被历史 g_createdIds 占满上限。
++		if (!reused)
++		{
++			for (const LightInfo& existing : g_lights)
++			{
++				if (!g_createdIds.count(existing.id) || existing.enabled) continue;
++				if (!existing.component || !IsAlive(existing.component)) continue;
++				lightOverride = existing.component;
++				goOverride = GetGameObject(existing.component);
++				templateId = existing.id;
++				templateName = existing.name;
++				reused = true;
++				Log("[LTM] reuse disabled created light old=%s new=%s id=%d",
++					existing.name.c_str(), request.name.c_str(), existing.id);
++				break;
++			}
++		}
+ 		void* templateGo = nullptr;
+ 		const LightInfo* best = nullptr;
+ 		int bestScore = -1000;
+ 		bool beamTemplateMissing = false;
+-		if (request.kind == "beam")
++		if (!reused && request.kind == "beam")
+ 		{
+ 			for (const LightInfo& light : g_lights)
+ 			{
+@@ -1961,12 +1990,12 @@
+ 			}
+ 			if (!best) beamTemplateMissing = true;
+ 		}
+-		if (beamTemplateMissing)
++		if (!reused && beamTemplateMissing)
+ 		{
+ 			Log("[LTM] beam template missing, skip %s", request.name.c_str());
+ 			return 0;
+ 		}
+-		for (const LightInfo& light : g_lights)
++		if (!reused) for (const LightInfo& light : g_lights)
+ 		{
+ 			if (best) break;
+ 			if (request.templateId && light.id != request.templateId) continue;
+@@ -2213,8 +2242,10 @@
+ 			info.id = id;
+ 			info.component = light;
+ 			info.transform = TransformOf(clone);
+-			info.componentHandle = RootHandle(info.component);
+-			info.transformHandle = RootHandle(info.transform);
++			// 复用路径返回的对象已经由 g_lights 持有根句柄；不要再次 Root，
++			// 否则每次导入同一预设都会泄漏两个 GCHandle。
++			info.componentHandle = reused ? 0 : RootHandle(info.component);
++			info.transformHandle = reused ? 0 : RootHandle(info.transform);
+ 			info.name = request.name;
+ 			if (info.transform) info.path = BuildPath(info.transform);
+ 			ReadInt(m.lightGetType, light, info.type);
+@@ -2228,6 +2259,17 @@
+ 				ReadVec3(m.transformGetPosition, info.transform, info.position);
+ 				ReadVec3(m.transformGetEuler, info.transform, info.euler);
+ 			}
++			if (reused)
++			{
++				for (LightInfo& existing : g_lights)
++				{
++					if (existing.id != id) continue;
++					info.componentHandle = existing.componentHandle;
++					info.transformHandle = existing.transformHandle;
++					existing = info;
++					break;
++				}
++			}
+ 			*outInfo = std::move(info);
+ 		}
+ 		Log("[LTM] created light id=%d name=%s template=%d(%s) type=%d center=%.1f,%.1f,%.1f",
+@@ -2242,11 +2284,19 @@
+ 		{
+ 			if (light.id != id) continue;
+ 			void* go = light.component && IsAlive(light.component) ? GetGameObject(light.component) : nullptr;
+-			DestroyGameObject(go);
+-			uint32_t componentHandle = light.componentHandle;
+-			uint32_t transformHandle = light.transformHandle;
+-			UnrootHandle(componentHandle);
+-			UnrootHandle(transformHandle);
++			if (go) DestroyGameObject(go);
++
++			// UnityEngine.Object.Destroy 是延迟销毁：不能在调用返回后立即释放
++			// GCHandle。先把托管对象保持 rooted，后续主线程 Tick 确认 fake-null
++			// 后再释放，避免对象包装器在销毁阶段被 GC 回收。
++			if (light.componentHandle || light.transformHandle)
++			{
++				g_retiredLightHandles.push_back(RetiredLightHandles{
++					light.component, light.transform,
++					light.componentHandle, light.transformHandle,
++					g_tickCount + 2
++				});
++			}
+ 			break;
+ 		}
+ 		g_lights.erase(std::remove_if(g_lights.begin(), g_lights.end(),
+@@ -2259,9 +2309,29 @@
+ 		++g_scanRevision;
+ 	}
+ 
++	void CollectRetiredLightHandlesLocked(bool force = false)
++	{
++		for (auto it = g_retiredLightHandles.begin(); it != g_retiredLightHandles.end(); )
++		{
++			if (!force && g_tickCount < it->releaseAfterTick) { ++it; continue; }
++			const bool componentAlive = it->component && IsAlive(it->component);
++			const bool transformAlive = it->transform && IsAlive(it->transform);
++			if (!force && (componentAlive || transformAlive))
++			{
++				// Destroy 可能因场景卸载/Unity 时序延后；继续持有句柄，不冒险释放。
++				++it;
++				continue;
++			}
++			UnrootHandle(it->componentHandle);
++			UnrootHandle(it->transformHandle);
++			it = g_retiredLightHandles.erase(it);
++		}
++	}
++
+ 	// ------------------------------------------------------------ queues
+ 	void ProcessQueuesLocked()
+ 	{
++		CollectRetiredLightHandlesLocked();
+ 		// 先删除旧的自建灯，再创建新预设灯，避免切换预设时旧灯占满 12 灯上限。
+ 		std::vector<int> deletes;
+ 		deletes.swap(g_deleteQueue);
+@@ -2276,9 +2346,15 @@
+ 				if (light.id != id || !light.component || !IsAlive(light.component)) continue;
+ 				bool value = false;
+ 				void* args[]{ &value };
+-				InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args);
+-				light.enabled = false;
+-				Log("[LTM] disable unused created light id=%d", id);
++				const bool invoked = g_api.methods.behaviourSetEnabled &&
++					InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args);
++				bool actual = light.enabled;
++				if (ReadBool(g_api.methods.behaviourGetEnabled, light.component, actual))
++					light.enabled = actual;
++				else if (invoked)
++					light.enabled = false;
++				Log("[LTM] disable unused created light id=%d invoked=%d enabled=%d",
++					id, invoked ? 1 : 0, light.enabled ? 1 : 0);
+ 				break;
+ 			}
+ 		}
+@@ -2289,7 +2365,13 @@
+ 		{
+ 			CreateRequest request = std::move(g_createQueue.front());
+ 			g_createQueue.erase(g_createQueue.begin());
+-			if (g_createdIds.size() >= 12)
++			const bool reusable = !request.name.empty() && std::any_of(
++				g_lights.begin(), g_lights.end(), [&](const LightInfo& light) {
++					return g_createdIds.count(light.id) != 0 &&
++						(light.name == request.name || !light.enabled) &&
++						light.component && IsAlive(light.component);
++				});
++			if (g_createdIds.size() >= 12 && !reusable)
+ 			{
+ 				Log("[LTM] created light limit reached (12), dropping '%s'", request.name.c_str());
+ 				continue;
+@@ -2338,12 +2420,7 @@
+ 	{
+ 		for (Track& track : g_tracks)
+ 		{
+-			const bool hadBinding = track.resolved;
+-			track.resolved = false;
+-			track.component = nullptr;
+-			track.transform = nullptr;
+ 			const LightInfo* match = nullptr;
+-			// Unity instance ID 可能在场景重载后被复用；有名称时必须同时匹配名称。
+ 			for (const LightInfo& light : g_lights)
+ 			{
+ 				if (light.id != track.id) continue;
+@@ -2354,40 +2431,45 @@
+ 			if (!match && !track.name.empty())
+ 			{
+ 				for (const LightInfo& light : g_lights)
+-					if (light.name == track.name && (track.path.empty() || light.path == track.path)) { match = &light; break; }
++					if (light.name == track.name && (track.path.empty() || light.path == track.path))
++					{ match = &light; break; }
+ 			}
+ 			if (!match && !track.name.empty())
+ 			{
+ 				for (const LightInfo& light : g_lights)
+ 					if (light.name == track.name) { match = &light; break; }
+ 			}
++
++			const bool sameBinding = match && track.component == match->component &&
++				track.transform == match->transform && track.resolved;
++			if (sameBinding) continue;
++
++			// 即使 InstanceID 相同，只要 Unity wrapper 指针变化也必须重新绑定。
++			// 旧逻辑只比较 ID，会继续使用已从扫描列表淘汰的旧对象。
++			UnrootHandle(track.componentHandle);
++			UnrootHandle(track.transformHandle);
++			track.component = nullptr;
++			track.transform = nullptr;
++			track.resolved = false;
++
+ 			if (!match)
+ 			{
+ 				static uint64_t lastMissingRevision = 0;
+ 				if (lastMissingRevision != g_trackRevision)
+ 				{
+ 					lastMissingRevision = g_trackRevision;
+-					Log("[LTM] track unresolved name='%s' id=%d lights=%zu", track.name.c_str(), track.id, g_lights.size());
+-				}
+-				if (hadBinding)
+-				{
+-					UnrootHandle(track.componentHandle);
+-					UnrootHandle(track.transformHandle);
++					Log("[LTM] track unresolved name='%s' id=%d lights=%zu",
++						track.name.c_str(), track.id, g_lights.size());
+ 				}
+ 				continue;
+ 			}
+-			if (hadBinding && track.id == match->id) { track.resolved = true; continue; }
+-			if (hadBinding)
+-			{
+-				UnrootHandle(track.componentHandle);
+-				UnrootHandle(track.transformHandle);
+-			}
++
+ 			track.id = match->id;
+ 			track.component = match->component;
+ 			track.transform = match->transform;
+ 			track.componentHandle = RootHandle(track.component);
+ 			track.transformHandle = RootHandle(track.transform);
+-			track.resolved = true;
++			track.resolved = track.component != nullptr && track.transform != nullptr;
+ 		}
+ 	}
+ 
+@@ -2819,28 +2901,14 @@
+ 		// 人物打光与灯位标记的清理不在锁内做：只置标志，由主线程下一帧处理。
+ 		g_actorEnabledRequest.store(false, std::memory_order_relaxed);
+ 		g_actorRestoreRequest.store(true, std::memory_order_relaxed);
++		// 调用方已持有 g_mutex（Tick/Shutdown）；这里绝不能再次 lock 同一把
++		// std::mutex，否则 reset/shutdown 会自锁。RestoreAllLocked 只在主线程调用。
+ 		if (g_sceneOverride.exchange(false, std::memory_order_relaxed))
+-		{
+-			std::lock_guard<std::mutex> lock(g_mutex);
+ 			SetSceneLightsEnabledLocked(true);
+-		}
+ 		if (g_ambientDim.exchange(false, std::memory_order_relaxed))
+-		{
+-			std::lock_guard<std::mutex> lock(g_mutex);
+ 			ApplyAmbientDimLocked(false);
+-		}
+ 		g_markersEnabled.store(false, std::memory_order_relaxed);
+ 		g_markersClearRequest.store(true, std::memory_order_relaxed);
+-		if (g_sceneOverride.exchange(false, std::memory_order_relaxed))
+-		{
+-			std::lock_guard<std::mutex> lock(g_mutex);
+-			SetSceneLightsEnabledLocked(true);
+-		}
+-		if (g_ambientDim.exchange(false, std::memory_order_relaxed))
+-		{
+-			std::lock_guard<std::mutex> lock(g_mutex);
+-			ApplyAmbientDimLocked(false);
+-		}
+ 		if (g_autotoolsRegistered && g_autotoolsRegistry.unregisterOwner)
+ 		{
+ 			g_autotoolsRegistry.unregisterOwner(g_autotoolsRegistry.context, "gakultm");
+@@ -3637,6 +3705,7 @@
+ 					// 切换预设：不销毁旧灯（销毁会崩），按名称复用；多余的自建灯只关掉。
+ 					g_createQueue.clear();
+ 					g_deleteQueue.clear();
++					g_disableQueue.clear(); // 旧的禁用请求不能误伤本次预设复用的灯
+ 					std::vector<std::string> keepNames;
+ 					for (const CreateRequest& request : rig) keepNames.push_back(request.name);
+ 					for (int id : g_createdIds)
+@@ -3984,7 +4053,7 @@
+ 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+ 	{
+ 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
+-		body += ",\"version\":\"0.9.40\"";
++		body += ",\"version\":\"0.9.41\"";
+ 		{
+ 			std::lock_guard<std::mutex> lock(g_mutex);
+ 			body += ",\"lights\":" + std::to_string(g_lights.size());
+@@ -4250,7 +4319,7 @@
+ 			ResolveTracksLocked();
+ 			if (!g_deferredCreates.empty() && !g_lights.empty())
+ 			{
+-				std::lock_guard<std::mutex> lock(g_mutex);
++				// 当前扫描分支已经持有 g_mutex；不能再次获取非递归 mutex。
+ 				for (CreateRequest& request : g_deferredCreates)
+ 				{
+ 					if (g_createdIds.size() + g_createQueue.size() >= 12) break;
+@@ -4260,10 +4329,7 @@
+ 				g_deferredCreates.clear();
+ 			}
+ 			if (g_sceneOverride.load(std::memory_order_relaxed))
+-			{
+-				std::lock_guard<std::mutex> lock(g_mutex);
+ 				SetSceneLightsEnabledLocked(false);
+-			}
+ 		}
+ 		else
+ 		{
+@@ -4390,7 +4456,7 @@
+ 	if (!output) return GAKU_E_INVALID_ARGUMENT;
+ 	if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
+ 	const GakuPluginDescriptor descriptor{ GAKU_ABI_VERSION, sizeof(GakuPluginDescriptor),
+-		"gakultm", "GakuLTM 灯光台", "0.9.40",
++		"gakultm", "GakuLTM 灯光台", "0.9.41",
+ 		Activate, RuntimeReady, Tick, nullptr, nullptr, Shutdown };
+ 	*output = descriptor;
+ 	return GAKU_OK;
