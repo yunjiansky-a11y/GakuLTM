@@ -96,6 +96,16 @@ AI 典型流程：
 4. `gaku_motion_load` + `gaku_motion_transport play` → 跟随播放验证
 5. `gaku_capture_window` 抓帧对比不同时间点的灯光
 
+## 实测记录（v0.2.0-rc.1）
+
+GakuMotion v0.2.0-rc.1 已注册 `motion.*` AutoTools 工具，实测通过：
+
+- `motion.load SOS` → 时长 131.8s
+- `motion.transport play` → 时间 1.99 → 5.47s 递增
+- `motion.transport seek 20` → 时间 21.98s
+- 同时 `gakultm.state.motion` = `{"connected":true,"state":"playing","time":22.38,"duration":131.8}`，
+  灯光时间轴与播放时间同步
+
 ## 注意
 
 - 生成的是 GakuLTM 预设 JSON，不会改动 GakuMotion 的曲目/动作数据

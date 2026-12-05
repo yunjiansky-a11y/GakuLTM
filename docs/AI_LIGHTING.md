@@ -70,15 +70,19 @@ AI 典型流程：
 3. MCP 调 `gaku_gakultm_scan` → `gaku_gakultm_preset_load`
 4. `gaku_gakultm_state` 确认 track 数；用 `gaku_capture_window` / `gaku_screenshot_3d` 抓不同时间点画面验证变化
 
-## 4. 与 GakuMotion 播放联动
+## 4. 与 GakuMotion 播放联动（已实测）
 
-- GakuLTM 本身已绑定 GakuMotion 的播放时间码（`gakultm.state.motion` 可读到 `connected/time/duration`），
-  预设关键帧按同一时间轴求值，因此 Live 中播放/暂停/seek 灯光会跟随。
-- 若使用带 **GakuAutoTools Adapter** 的 GakuMotion 构建（v0.2.0-rc.1+，仓库 `crested-ezios/GakuMotion`），
-  MCP 里还会出现 `gaku_motion_list` / `gaku_motion_load` / `gaku_motion_transport` 等工具，
-  AI 可以自己加载曲目、seek 到指定拍点、播放，再逐步核对灯光。
-- 当前本机安装的 GakuMotion 构建未注册 `motion.*` 工具（`/tools` 只能看到 `gakultm.*` 与 `base.*`），
-  所以本流程的“载入/播放”需要手动或等 GakuMotion 更新；分析→生成→载入灯光这一段已可全自动。
+- GakuLTM 绑定 GakuMotion 播放时间码：`gakultm.state.motion` 可读到 `connected/time/duration/state`
+- 预设关键帧按同一时间轴求值，Live / 摄影棚预览中播放、暂停、seek 灯光都会跟随
+- 使用带 **GakuAutoTools Adapter** 的 GakuMotion 构建（**v0.2.0-rc.1 已实测通过**）时，
+  MCP 额外暴露：
+  - `gaku_motion_list` — 曲目列表
+  - `gaku_motion_status` — 播放状态 / 当前时间 / 时长
+  - `gaku_motion_load` — 加载曲目（`motion_key`，如 `SOS`）
+  - `gaku_motion_transport` — `play` / `pause` / `stop` / `seek` / `speed`
+- 实测链路：`motion.load SOS`（131.8s）→ `motion.transport play` → 时间 1.99→5.47s 递增 →
+  `seek 20` → 时间 21.98s；同一时刻 `gakultm.state.motion.time`（22.38）与 GakuMotion 一致，
+  说明灯光时间轴确实跟随播放时间。
 
 ## 5. 注意
 
