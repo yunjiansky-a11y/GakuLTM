@@ -1,3 +1,9 @@
+## 开发快照（2026-12-06）
+
+- 移除已定位到崩溃的游戏内 MMD 加载及材质写入路径。
+- 加入 Blender 离线 SOS 时间轴、灯光往返、后摆布料和发束烘焙脚本。
+- 本地构建与 Blender 抽查已完成。游戏内预设加载、角色绑定和全段视觉回归仍待验证。参见 [Blender 开发说明](docs/BLENDER_WIP.md)。
+
 ## v0.9.95（未发布：隐藏 MMD 材质入口）
 
 - 引擎侧 AssetBundle 加载不可用（见 0.9.93/0.9.94），MMD 材质入口从面板隐藏（代码保留）。
@@ -79,6 +85,15 @@
 - Add regression checks for reuse, handle lifetime, track rebinding, and lock discipline.
 
 # GakuLTM 更新记录
+
+## v0.9.95（未发布：移除 MMD 实验的崩溃路径）
+
+- 删除引擎侧 AssetBundle 直接加载（`LoadFromFile` 被裁剪 / `LoadFromMemory` 崩溃 / `LoadFromFileAsync` 卡死）
+- 删除材质数组写入（`get_sharedMaterials` / `set_sharedMaterials` 在本作会崩）
+- MMD 材质现在只有一条路径：GakuSRM 服务取 shader → 新建材质 → `set_sharedMaterial`（单材质槽身体）
+- 摄影棚多材质槽角色不替换，仅记日志；不再有任何会崩的分支
+- 实验开关仍默认关闭（`plugins/GakuLTM/mmd.experimental` 或 `GAKULTM_MMD_EXPERIMENTAL=1`）
+- 测试：224 项通过
 
 ## v0.9.89（未发布：MMD 材质实验分支 + 安全门控）
 

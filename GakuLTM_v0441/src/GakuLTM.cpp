@@ -1744,7 +1744,7 @@ namespace
 		handle = 0;
 	}
 
-	
+
 
 	void DestroyGameObject(void* go)
 	{
@@ -2008,8 +2008,9 @@ namespace
 	std::atomic<bool> g_mmdMaterialsOn{ false };          // 实际生效状态（主线程发布）
 	struct MmdSwapEntry
 	{
-		void* material;      // 被改写 shader 的共享材质
-		void* originalShader;
+		void* renderer;
+		void* original;
+		void* replacement;
 	};
 	std::vector<MmdSwapEntry> g_mmdSwapped;
 	int g_mmdSceneHandle = 0;
@@ -2993,186 +2994,6 @@ namespace
 	}
 
 	// 从 <plugins>/GakuLTM/mmd.bundle 加载外部 MMD 材质 shader（LoadAllAssets 后按类型挑 Shader）。
-	// 从已加载的 AssetBundle 里取出 Shader。
-	std::string GameUnityVersion();
-
-	bool MmdBundleVersionMatches(const std::wstring& path)
-	{
-		std::ifstream file(std::filesystem::path(path), std::ios::binary);
-		if (!file) return false;
-		char header[512]{};
-		file.read(header, sizeof(header) - 1);
-		const std::string text(header, static_cast<size_t>(file.gcount()));
-		const size_t pos = text.find("6000.");
-		if (pos == std::string::npos) { Log("[LTM] mmd bundle: version header not found"); return false; }
-		size_t end = pos;
-		while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '.')) ++end;
-		const std::string bundleVersion = text.substr(pos, end - pos);
-		const std::string gameVersion = GameUnityVersion();
-		const bool match = !gameVersion.empty() && bundleVersion == gameVersion;
-		if (!match)
-			Log("[LTM] mmd bundle: Unity version mismatch bundle=%s game=%s (refusing to load)",
-				bundleVersion.c_str(), gameVersion.c_str());
-		return match;
-	}
-	void ExtractShaderFromBundle(void* bundle)
-	{
-		if (!bundle) return;
-		void* bundleClass = FindClassAnywhere("UnityEngine", "AssetBundle");
-		if (!bundleClass) return;
-		g_mmdBundleExtracted = true;
-		static void* loadAsset = nullptr;
-		static void* loadAll = nullptr;
-		static void* getAll = nullptr;
-		if (!loadAsset) loadAsset = Method(bundleClass, "LoadAsset", 1);
-		if (!loadAll) loadAll = Method(bundleClass, "LoadAllAssets", 0);
-		if (!getAll) getAll = Method(bundleClass, "GetAllAssetNames", 0);
-		if (getAll)
-		{
-			const Invocation namesResult = InvokeEx(bundle, getAll, nullptr);
-			void* namesArray = namesResult.ok ? namesResult.value : nullptr;
-			if (namesArray && g_api.arrayLength)
-			{
-				const uintptr_t count = g_api.arrayLength(namesArray);
-				void** items = reinterpret_cast<void**>(static_cast<char*>(namesArray) + 0x20);
-				for (uintptr_t i = 0; i < count && i < 32; ++i)
-					if (items[i]) Log("[LTM] mmd bundle: asset '%s'", GetName(items[i]).c_str());
-			}
-		}
-		if (loadAsset && g_api.stringNew)
-		{
-			const char* names[] = { "Assets/GakuLTM/MmdLight.shader", "MmdLight", "MmdLight.shader" };
-			for (const char* want : names)
-			{
-				void* text = g_api.stringNew(want);
-				if (!text) continue;
-				void* args[]{ text };
-				const Invocation asset = InvokeEx(bundle, loadAsset, args);
-				void* item = asset.ok ? asset.value : nullptr;
-				if (item) { g_mmdBundleShader = item; Log("[LTM] mmd bundle: LoadAsset('%s') ok", want); break; }
-			}
-		}
-		if (!g_mmdBundleShader && loadAll)
-		{
-			const Invocation assets = InvokeEx(bundle, loadAll, nullptr);
-			void* assetsArray = assets.ok ? assets.value : nullptr;
-			if (assetsArray && g_api.arrayLength)
-			{
-				const uintptr_t count = g_api.arrayLength(assetsArray);
-				void** items = reinterpret_cast<void**>(static_cast<char*>(assetsArray) + 0x20);
-				for (uintptr_t i = 0; i < count; ++i)
-				{
-					void* item = items[i];
-					if (!item) continue;
-					void* klass = g_api.objectClassOf(item);
-					for (int depth = 0; klass && depth < 8; ++depth)
-					{
-						if (klass == g_api.shaderClass) { g_mmdBundleShader = item; break; }
-						klass = g_api.classParent ? g_api.classParent(klass) : nullptr;
-					}
-					if (g_mmdBundleShader) break;
-				}
-			}
-		}
-		if (g_mmdBundleShader)
-			Log("[LTM] mmd bundle: shader loaded '%s'", GetName(g_mmdBundleShader).c_str());
-		else
-			Log("[LTM] mmd bundle: no Shader asset");
-	}
-
-	// 用 LoadFromFileAsync 打开 bundle（IL2CPP 里 LoadFromFile 被裁剪），之后每帧轮询。
-	void StartMmdBundleLoad()
-	{
-		if (!g_mmdBundleLoadAllowed.load(std::memory_order_relaxed)) return;
-		if (g_mmdBundleRequest || g_mmdBundle || g_mmdBundleTried) return;
-		g_mmdBundleTried = true;
-		const std::wstring path = g_dataDir + L"\\mmd.bundle";
-		std::error_code error;
-		if (!std::filesystem::exists(std::filesystem::path(path), error))
-		{
-			Log("[LTM] mmd bundle: not found");
-			return;
-		}
-		if (!MmdBundleVersionMatches(path)) { Log("[LTM] mmd bundle: version mismatch, abort"); return; }
-		void* bundleClass = FindClassAnywhere("UnityEngine", "AssetBundle");
-		if (!bundleClass) { Log("[LTM] mmd bundle: class missing"); return; }
-		static void* loadAsync = nullptr;
-		if (!loadAsync) loadAsync = Method(bundleClass, "LoadFromFileAsync", 1);
-		if (!loadAsync || !g_api.stringNew) { Log("[LTM] mmd bundle: LoadFromFileAsync missing"); return; }
-		// 宽字符路径必须转 UTF-8（按字节强转会变成乱码路径）。
-		const int needed = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
-		std::string narrow(static_cast<size_t>(needed > 0 ? needed : 0), '\0');
-		if (needed > 0)
-			WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), narrow.data(), needed, nullptr, nullptr);
-		void* text = g_api.stringNew(narrow.c_str());
-		if (!text) return;
-		void* args[]{ text };
-		const Invocation request = InvokeEx(nullptr, loadAsync, args);
-		g_mmdBundleRequest = request.ok ? request.value : nullptr;
-		Log("[LTM] mmd bundle: request=%p path=%s", g_mmdBundleRequest, narrow.c_str());
-	}
-
-	void PollMmdBundle()
-	{
-		if (!g_mmdBundleRequest || g_mmdBundle) return;
-		static void* getAssetBundle = nullptr;
-		static void* getIsDone = nullptr;
-		if (!getAssetBundle)
-		{
-			void* requestClass = FindClassAnywhere("UnityEngine", "AssetBundleCreateRequest");
-			if (!requestClass) return;
-			getAssetBundle = Method(requestClass, "get_assetBundle", 0);
-			getIsDone = Method(requestClass, "get_isDone", 0);
-			if (!getIsDone)
-			{
-				void* asyncClass = FindClassAnywhere("UnityEngine", "AsyncOperation");
-				if (asyncClass) getIsDone = Method(asyncClass, "get_isDone", 0);
-			}
-		}
-		if (!getAssetBundle || !getIsDone) return;
-		bool done = false;
-		const bool readOk = ReadBool(getIsDone, g_mmdBundleRequest, done);
-		static int pollLogs = 0;
-		if (pollLogs < 6)
-		{
-			++pollLogs;
-			Log("[LTM] mmd bundle poll: ok=%d done=%d alive=%d", readOk ? 1 : 0, done ? 1 : 0, IsAlive(g_mmdBundleRequest) ? 1 : 0);
-		}
-		if (!readOk || !done) return;
-		const Invocation result = InvokeEx(g_mmdBundleRequest, getAssetBundle, nullptr);
-		void* bundle = result.ok ? result.value : nullptr;
-		if (!bundle) return;
-		g_mmdBundle = bundle;
-		ExtractShaderFromBundle(bundle);
-	}
-
-	std::string GameUnityVersion();
-	bool MmdBundleVersionMatches(const std::wstring& path);
-
-	// AssetBundle 必须与游戏 Unity 版本一致，否则加载 shader 会直接崩。
-	// 读 bundle 头里的 UnityFS 版本串（如 6000.0.77f1）与运行版本比对。
-	std::string GameUnityVersion();
-
-
-
-	std::string GameUnityVersion()
-	{
-		static std::string cached;
-		if (!cached.empty()) return cached;
-		void* appClass = FindClassAnywhere("UnityEngine", "Application");
-		if (appClass)
-		{
-			void* getter = Method(appClass, "get_unityVersion", 0);
-			if (getter)
-			{
-				const Invocation result = InvokeEx(nullptr, getter, nullptr);
-				if (result.ok && result.value) cached = ManagedString(result.value);
-			}
-		}
-		if (cached.empty()) cached = "6000.0.77f1";
-		return cached;
-	}
-
 	void* EnsureMmdShaderViaSrm()
 	{
 		if (g_mmdBundleShader)
@@ -3207,7 +3028,7 @@ namespace
 			Log("[LTM] srm assets: bundle missing");
 			return nullptr;
 		}
-		if (!MmdBundleVersionMatches(wide)) return nullptr;
+
 		const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
 		std::string path(static_cast<size_t>(needed > 0 ? needed : 0), '\0');
 		if (needed > 0)
@@ -3232,32 +3053,7 @@ namespace
 
 	void* ResolveMmdShader()
 	{
-		if (g_mmdBundleShader) return g_mmdBundleShader;
-		StartMmdBundleLoad();
-		if (g_mmdBundleShader) return g_mmdBundleShader;
-		static void* cached = nullptr;
-		if (cached) return cached;
-		if (!g_api.objectClass || !g_api.objectClassOf || !g_api.shaderTypeObject) return nullptr;
-		static void* findAllAll = nullptr;
-		if (!findAllAll) findAllAll = Method(g_api.objectClass, "FindObjectsOfTypeAll", 1);
-		if (!findAllAll) return nullptr;
-		void* args[]{ g_api.shaderTypeObject };
-		const Invocation result = InvokeEx(nullptr, findAllAll, args);
-		void* array = result.ok ? result.value : nullptr;
-		if (!array || !g_api.arrayLength) return nullptr;
-		const uintptr_t count = g_api.arrayLength(array);
-		void** items = reinterpret_cast<void**>(static_cast<char*>(array) + 0x20);
-		const char* preferred[] = { "Environment/Ground", "Environment/Default", "Campus/Actor/Default" };
-		for (const char* want : preferred)
-		{
-			for (uintptr_t index = 0; index < count; ++index)
-			{
-				void* shader = items[index];
-				if (!shader) continue;
-				if (GetName(shader) == want) { cached = shader; Log("[LTM] mmd shader = %s", want); return cached; }
-			}
-		}
-		return nullptr;
+		return EnsureMmdShaderViaSrm();
 	}
 
 	// 把我们灯光的方向/颜色推给外部 shader（10Hz，调用方已限频）。
@@ -3459,15 +3255,18 @@ namespace
 
 	void RestoreMmdMaterials()
 	{
-		static void* setShader = nullptr;
-		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
-		for (auto& entry : g_mmdSwapped)
-		{
-			if (!IsAlive(entry.material) || !IsAlive(entry.originalShader)) continue;
-			void* args[]{ entry.originalShader };
-			InvokeOk(entry.material, setShader, args);
-		}
-		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu materials)", g_mmdSwapped.size());
+		if (g_api.methods.rendererSetSharedMaterial)
+			for (auto& entry : g_mmdSwapped)
+			{
+				bool restored = false;
+				if (IsAlive(entry.renderer) && IsAlive(entry.original))
+				{
+					void* args[]{ entry.original };
+					restored = InvokeOk(entry.renderer, g_api.methods.rendererSetSharedMaterial, args);
+				}
+				if (restored) DestroyGameObject(entry.replacement);
+			}
+		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu)", g_mmdSwapped.size());
 		g_mmdSwapped.clear();
 		g_mmdSceneHandle = 0;
 		g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
@@ -3479,14 +3278,7 @@ namespace
 		RestoreMmdMaterials();
 		if (!g_mmdBundleShader)
 		{
-			if (!g_mmdBundleLoadAllowed.load(std::memory_order_relaxed))
-			{
-				Log("[LTM] mmd materials: disabled (bundle loading off)");
-				g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-				return;
-			}
-			if (g_mmdBundleRequest || !g_mmdBundleTried) { Log("[LTM] mmd materials: waiting for bundle shader"); return; }
-			Log("[LTM] mmd materials: skipped (no bundle shader)");
+			Log("[LTM] mmd materials: bundle shader unavailable");
 			g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
 			return;
 		}
@@ -3494,44 +3286,62 @@ namespace
 		if (!actor || !IsAlive(actor)) { Log("[LTM] mmd materials: no actor"); return; }
 		void* shader = ResolveMmdShader();
 		if (!IsAlive(shader)) { Log("[LTM] mmd materials: shader unavailable"); return; }
+		if (!g_api.methods.materialCtor || !g_api.methods.rendererSetSharedMaterial) return;
 
-		static void* getMaterials = nullptr;
-		static void* getShader = nullptr;
-		static void* setShader = nullptr;
-		static void* hasProperty = nullptr;
-		if (!getMaterials) getMaterials = Method(g_api.rendererClass, "get_sharedMaterials", 0);
-		if (!getShader) getShader = Method(g_api.materialClass, "get_shader", 0);
-		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
-		if (!hasProperty) hasProperty = Method(g_api.materialClass, "HasProperty", 1);
-		if (!getMaterials || !getShader || !setShader) { Log("[LTM] mmd materials: api missing"); return; }
+		static void* getSharedMaterial = nullptr;
+		static void* getMainTexture = nullptr;
+		static void* getColor = nullptr;
+		static void* setTexture = nullptr;
+		static void* setColor = nullptr;
+		if (!getSharedMaterial) getSharedMaterial = Method(g_api.rendererClass, "get_sharedMaterial", 0);
+		if (!getMainTexture) getMainTexture = Method(g_api.materialClass, "get_mainTexture", 0);
+		if (!getColor) getColor = Method(g_api.materialClass, "get_color", 0);
+		if (!setTexture) setTexture = StringPropertyMethod(g_api.materialClass, "SetTexture", 2);
+		if (!setColor) setColor = StringPropertyMethod(g_api.materialClass, "SetColor", 2);
+		if (!getSharedMaterial || !getMainTexture || !setTexture || !setColor) { Log("[LTM] mmd materials: api missing"); return; }
 
 		std::vector<void*> renderers;
 		CollectActorRenderers(actor, renderers);
 		int swapped = 0;
-		for (size_t index = 0; index < renderers.size(); ++index)
+		for (size_t index = 0; index < renderers.size() && swapped < 8; ++index)
 		{
 			void* renderer = renderers[index];
 			if (!IsAlive(renderer)) continue;
-			const Invocation slots = InvokeEx(renderer, getMaterials, nullptr);
-			if (!slots.ok || !slots.value || !g_api.arrayLength) continue;
-			const auto count = g_api.arrayLength(slots.value);
-			if (count == 0 || count > 16) continue;
-			void** items = reinterpret_cast<void**>(static_cast<char*>(slots.value) + 0x20);
-			for (uintptr_t slot = 0; slot < count; ++slot)
+			const Invocation original = InvokeEx(renderer, getSharedMaterial, nullptr);
+			void* originalMaterial = original.ok ? original.value : nullptr;
+			if (!IsAlive(originalMaterial)) continue;
+			const std::string name = GetName(originalMaterial);
+			if (!name.starts_with("m_bdy")) continue;
+
+			void* texture = InvokeEx(originalMaterial, getMainTexture, nullptr).value;
+			if (!IsAlive(texture)) { Log("[LTM] mmd renderer[%zu]: base texture unavailable, skipped", index); continue; }
+			Color tint{ 1, 1, 1, 1 };
+			ReadColor(getColor, originalMaterial, tint);
+
+			void* material = g_api.objectNew(g_api.materialClass);
+			if (!material) continue;
+			void* ctorArgs[]{ shader };
+			if (!InvokeOk(material, g_api.methods.materialCtor, ctorArgs)) { DestroyGameObject(material); continue; }
+
+			void* texName = g_api.stringNew ? g_api.stringNew("_MainTex") : nullptr;
+			void* colName = g_api.stringNew ? g_api.stringNew("_Color") : nullptr;
+			void* texArgs[]{ texName, texture };
+			void* colArgs[]{ colName, &tint };
+			if (!texName || !colName || !InvokeOk(material, setTexture, texArgs) ||
+				!InvokeOk(material, setColor, colArgs) || !UpdateMmdMaterialParameters(material))
 			{
-				void* material = items[slot];
-				if (!IsAlive(material)) continue;
-				const std::string name = GetName(material);
-				if (!name.starts_with("m_bdy")) continue;
-				void* originalShader = InvokeEx(material, getShader, nullptr).value;
-				if (!IsAlive(originalShader)) continue;
-				if (originalShader == shader) continue;
-				void* args[]{ shader };
-				if (!InvokeOk(material, setShader, args)) { Log("[LTM] mmd material[%zu]: set_shader failed", slot); continue; }
-				UpdateMmdMaterialParameters(material);
-				g_mmdSwapped.push_back({ material, originalShader });
-				++swapped;
+				Log("[LTM] mmd renderer[%zu]: material setup failed", index);
+				DestroyGameObject(material);
+				continue;
 			}
+			void* setArgs[]{ material };
+			if (!InvokeOk(renderer, g_api.methods.rendererSetSharedMaterial, setArgs))
+			{
+				DestroyGameObject(material);
+				continue;
+			}
+			g_mmdSwapped.push_back({ renderer, originalMaterial, material });
+			++swapped;
 		}
 		g_mmdSceneHandle = g_lastActiveSceneHandle;
 		g_mmdMaterialsOn.store(!g_mmdSwapped.empty(), std::memory_order_relaxed);
@@ -3559,15 +3369,8 @@ namespace
 		const bool have = g_mmdMaterialsOn.load(std::memory_order_relaxed);
 		if (want && !have)
 		{
-			// 结论（2026-12-05）：本构建加载外部 AssetBundle（哪怕只含 TextAsset）都会在
-			// UnityPlayer 内崩溃，SRM 与自建路径一致，与 shader/管线无关。
-			// 因此外部加载保持禁用，保证绝不崩溃；加载路径代码保留待引擎/loader 修复后启用。
-			static bool loggedDisabled = false;
-			if (!loggedDisabled)
-			{
-				loggedDisabled = true;
-				Log("[LTM] mmd materials: external bundle loading disabled (LoadFromFile missing, LoadFromMemory crashes, LoadFromFileAsync never completes; request object stays alive)");
-			}
+			// shader 只走 GakuSRM 资源服务；引擎侧 AssetBundle API 在本构建不可用/会崩，已移除。
+			EnsureMmdShaderViaSrm();
 		}
 		if (want && have)
 		{
@@ -3577,7 +3380,7 @@ namespace
 			{
 				lastGlobals = now;
 				UpdateMmdLightingGlobals();
-				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.material);
+				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.replacement);
 			}
 			return;
 		}
