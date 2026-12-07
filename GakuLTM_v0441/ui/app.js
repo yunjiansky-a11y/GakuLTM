@@ -57,6 +57,13 @@ const state = {
   canCreate: false,
   markers: false,
   actor: { found: false, enabled: false, additive: 1, multi: false, actorCount: 0, riggedActors: 0, multiStatus: '', status: '' },
+  actorRigs: [],
+  actorRigRefreshAt: 0,
+  actorRigKey: null,
+  actorRigInputs: new Map(),
+  actorRigTitles: new Map(),
+  timelineFrame: 0,
+  tracksStale: false,
   keyboard: false,
   keyboardRevision: 0,
   sentSelection: null,
@@ -129,6 +136,11 @@ function resolvedSignature() {
 }
 
 async function refreshTracksFromNative() {
+  // A poll arriving mid-drag would replace the objects being edited and lose the move.
+  if (state.dragging) {
+    state.tracksStale = true
+    return
+  }
   try {
     const result = await request('lighting.tracks.get', {})
     const selectedKeyTime = state.selectedKey ? state.selectedKey.t : null
@@ -192,6 +204,18 @@ async function pollState() {
   try {
     const result = await request('lighting.state', {})
     applyTransport(result)
+    if (result.actorLighting?.multi && performance.now() - state.actorRigRefreshAt > 900) {
+      state.actorRigRefreshAt = performance.now()
+      const rigs = await request('lighting.actorRigState', {}).catch(() => null)
+      if (rigs?.available) {
+        state.actorRigs = rigs.actors || []
+        renderActorRigControls()
+      }
+    } else if (!result.actorLighting?.multi && state.actorRigs.length) {
+      // Multi lighting was turned off: drop stale rows instead of leaving them editable.
+      state.actorRigs = []
+      renderActorRigControls()
+    }
   } catch (error) {
     setMotionPill('off', 'GakuMotion 未连接')
   }
@@ -244,9 +268,13 @@ function applyTransport(result) {
   if (followInput.checked !== state.follow) followInput.checked = state.follow
   if (!state.transport.playing) state.previewTime = Number(result.previewTime ?? result.time) || 0
 
-  if (!state.transport.available) setMotionPill('off', 'GakuMotion 未连接')
+  if (result.clockSource === 'off') setMotionPill('off', '灯光跟随已关闭')
+  else if (result.clockSource === 'preview') setMotionPill('on', '灯光手动预览')
+  else if (result.clockSource === 'held') setMotionPill('off', 'GakuMotion 断开，保持灯光')
+  else if (!state.transport.available) setMotionPill('off', '等待 GakuMotion 时钟')
   else if (state.transport.playing) setMotionPill('play', 'GakuMotion 播放中')
-  else setMotionPill('on', 'GakuMotion 已暂停 / ' + (state.transport.state || '待机'))
+  else if (state.transport.state === 'paused') setMotionPill('on', 'GakuMotion 已暂停')
+  else setMotionPill('on', 'GakuMotion 已连接 · 待机')
 }
 
 function setMotionPill(kind, text) {
@@ -373,7 +401,8 @@ function renderTracks() {
     card.append(h('div', { class: 'track-title' },
       h('div', { class: 'track-name', text: track.name }),
       h('div', { class: 'track-sub' },
-        resolved ? (track.path || '（无路径）') : h('span', { class: 'warn', text: '场景中未找到该灯（可能已切换场景）' }))))
+        resolved ? (track.path || '（无路径）')
+          : h('span', { class: 'warn', text: track.bindNote || '场景中未找到该灯（可能已切换场景）' }))))
 
     const controls = h('div', { class: 'track-controls' })
     controls.append(numberField('颜色', track.color, null, (value) => { track.color = value; schedulePush() }, true))
@@ -873,47 +902,103 @@ function addKeyAt(track, time) {
   schedulePush()
 }
 
+// Keep a dragged key clear of an existing key at the same instant: identical
+// times are collapsed to the last entry on load, which would silently drop a key.
+function uniqueKeyTime(track, key, time) {
+  const minimum = 1e-3
+  let value = clamp(time, 0, 36000)
+  for (let pass = 0; pass < 4; ++pass) {
+    const hit = track.keys.find((other) => other !== key && Math.abs(other.t - value) < minimum)
+    if (!hit) break
+    value = hit.t + minimum <= 36000 ? hit.t + minimum : hit.t - minimum
+  }
+  return clamp(value, 0, 36000)
+}
+
+function redrawTimelineSoon() {
+  if (state.timelineFrame) return
+  state.timelineFrame = requestAnimationFrame(() => {
+    state.timelineFrame = 0
+    drawTimeline()
+  })
+}
+
+function endTimelineDrag(commit) {
+  const dragging = state.dragging
+  state.dragging = null
+  if (dragging && dragging.mode === 'key') {
+    if (dragging.pointerId !== undefined && canvas().hasPointerCapture?.(dragging.pointerId)) {
+      canvas().releasePointerCapture(dragging.pointerId)
+    }
+    if (commit) schedulePush()
+    drawTimeline()
+  }
+  if (state.tracksStale && !state.dragging) {
+    state.tracksStale = false
+    refreshTracksFromNative()
+  }
+}
+
 function initCanvasEvents() {
   const element = canvas()
-  element.addEventListener('mousedown', (event) => {
+  element.addEventListener('pointerdown', (event) => {
+    if (event.button === 2 || !event.isPrimary) return
     const point = canvasPoint(event)
-    if (event.button === 2) return
+    element.setPointerCapture?.(event.pointerId)
     if (point.y < 24) {
       scrubTo(timeAtX(point.x, point.width))
-      state.dragging = { mode: 'scrub' }
+      state.dragging = { mode: 'scrub', pointerId: event.pointerId }
+      drawTimeline()
       return
     }
     const track = trackAtY(point.y)
-    if (!track) return
+    if (!track) {
+      element.releasePointerCapture?.(event.pointerId)
+      return
+    }
     const key = keyAt(track, point.x, point.y)
     if (key) {
+      event.preventDefault()
       state.selectedTrackId = track.id
       state.selectedKey = key
-      state.dragging = { mode: 'key', track, key, offset: key.t - timeAtX(point.x, point.width) }
+      state.dragging = { mode: 'key', track, key, pointerId: event.pointerId,
+        offset: key.t - timeAtX(point.x, point.width) }
       renderTracks()
+      drawTimeline()
     } else {
       state.selectedTrackId = track.id
       scrubTo(timeAtX(point.x, point.width))
-      state.dragging = { mode: 'scrub' }
+      state.dragging = { mode: 'scrub', pointerId: event.pointerId }
       renderTracks()
+      drawTimeline()
     }
   })
-  element.addEventListener('mousemove', (event) => {
-    if (!state.dragging) return
+  element.addEventListener('pointermove', (event) => {
+    if (!state.dragging || event.pointerId !== state.dragging.pointerId) return
     const point = canvasPoint(event)
     if (state.dragging.mode === 'scrub') {
       scrubTo(timeAtX(point.x, point.width))
+      redrawTimelineSoon()
       return
     }
-    if (state.dragging.mode === 'key') {
-      const { track, key, offset } = state.dragging
-      key.t = clamp(timeAtX(point.x, point.width) + offset, 0, 36000)
-      track.keys.sort((a, b) => a.t - b.t)
-    }
+    const { track, key, offset } = state.dragging
+    // Redraw on every move so the diamond follows the cursor instead of waiting for a poll.
+    key.t = uniqueKeyTime(track, key, timeAtX(point.x, point.width) + offset)
+    track.keys.sort((a, b) => a.t - b.t)
+    if (state.selectedKey === key) renderMoveStrip()
+    redrawTimelineSoon()
   })
-  window.addEventListener('mouseup', () => {
-    if (state.dragging && state.dragging.mode === 'key') schedulePush()
-    state.dragging = null
+  element.addEventListener('pointerup', (event) => {
+    if (!state.dragging || event.pointerId !== state.dragging.pointerId) return
+    endTimelineDrag(true)
+  })
+  element.addEventListener('pointercancel', (event) => {
+    if (!state.dragging || event.pointerId !== state.dragging.pointerId) return
+    endTimelineDrag(true)
+  })
+  element.addEventListener('lostpointercapture', (event) => {
+    if (!state.dragging || event.pointerId !== state.dragging.pointerId) return
+    endTimelineDrag(true)
   })
   element.addEventListener('dblclick', (event) => {
     const point = canvasPoint(event)
@@ -989,6 +1074,8 @@ async function loadPreset(name) {
       id: track.id,
       name: track.name,
       path: track.path || '',
+      bind: track.bind || '',
+      bindNote: track.bindNote || '',
       color: track.color || [1, 1, 1],
       intensity: track.intensity ?? 1,
       range: track.range ?? 10,
@@ -1068,6 +1155,74 @@ function actorElements() {
     mmdRimLabel: document.getElementById('actor-mmd-rim-label'),
     mmdAmbient: document.getElementById('actor-mmd-ambient'),
     mmdAmbientLabel: document.getElementById('actor-mmd-ambient-label'),
+  }
+}
+
+async function setActorRig(actorId, role, patch) {
+  try {
+    await request('lighting.actorRigControl', { actorId, role, ...patch })
+    state.actorRigRefreshAt = 0
+    await pollState()
+  } catch (error) {
+    toast('角色补光设置失败：' + error.message)
+  }
+}
+
+function actorRigLabel(actor) {
+  // Real per-actor name from the game model/GakuMotion mapping; never the globally
+  // selected idol. Identity stays the numeric actor id, the name is display only.
+  const name = String(actor.name || '').trim() || String(actor.character || '').trim().toUpperCase()
+  return (name || '未知角色') + ' · #' + actor.id
+}
+
+function renderActorRigControls() {
+  const root = document.getElementById('actor-rig-controls')
+  if (!root) return
+  const actors = state.actorRigs || []
+  const key = actors.map(actor => actor.id).join(',')
+  if (key !== state.actorRigKey) {
+    state.actorRigKey = key
+    state.actorRigInputs.clear()
+    state.actorRigTitles.clear()
+    root.replaceChildren()
+    for (const actor of actors) {
+      const title = h('strong', { text: actorRigLabel(actor) })
+      state.actorRigTitles.set(actor.id, title)
+      const section = h('section', { class: 'actor-rig-card' }, title)
+      for (const [role, label] of [['key', '主光'], ['rim', '轮廓光']]) {
+        const rig = (actor.rig || []).find(item => item.role === role)
+        if (!rig) continue
+        const enabled = h('input', { type: 'checkbox', checked: rig.enabled, onchange: event => setActorRig(actor.id, role, { enabled: event.target.checked }) })
+        const value = h('span', { class: 'actor-rig-value', text: Number(rig.intensity).toFixed(1) })
+        const range = h('input', {
+          type: 'range', min: '0', max: '20', step: '0.1', value: rig.intensity,
+          oninput: event => { value.textContent = Number(event.target.value).toFixed(1) },
+          onchange: event => setActorRig(actor.id, role, { intensity: Number(event.target.value) }),
+        })
+        section.append(h('div', { class: 'actor-rig-row' }, h('label', {}, enabled, label), range, value))
+        state.actorRigInputs.set(actor.id + '/' + role, { enabled, range, value })
+      }
+      root.append(section)
+    }
+    if (!root.children.length) root.append(h('div', { class: 'hint', text: '启用多人补光并识别到角色后，可分别调整每人的主光与轮廓光。' }))
+    return
+  }
+  // Only refresh values in place: rebuilding nodes here would destroy a range input mid-drag.
+  for (const actor of actors) {
+    const title = state.actorRigTitles.get(actor.id)
+    const wanted = actorRigLabel(actor)
+    if (title && title.textContent !== wanted) title.textContent = wanted
+    for (const [role] of [['key'], ['rim']]) {
+      const rig = (actor.rig || []).find(item => item.role === role)
+      const inputs = state.actorRigInputs.get(actor.id + '/' + role)
+      if (!rig || !inputs) continue
+      if (document.activeElement !== inputs.enabled) inputs.enabled.checked = Boolean(rig.enabled)
+      if (document.activeElement !== inputs.range) {
+        const next = String(Number(rig.intensity))
+        if (inputs.range.value !== next) inputs.range.value = next
+        inputs.value.textContent = Number(rig.intensity).toFixed(1)
+      }
+    }
   }
 }
 

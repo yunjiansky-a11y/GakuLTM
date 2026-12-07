@@ -6,13 +6,14 @@
 //   * 所有 IL2CPP 调用只在 Unity 主线程（onTick / 渲染帧回调）发生；
 //     Web 面板线程只读写模型数据并置标志位。
 //   * 首次改动某盏灯前记录原始快照，复位时按快照还原。
-//   * 时间来源：gakumotion.web-panel/v1 的 state.get（player.time / state）。
+//   * 时间来源：优先 GakuMotion 原生时钟，旧版回退到 Web 面板的 state.get。
 //     没有 GakuMotion 时退化为手动预览时间。
 
 #include "GakuPlugin.h"
 #include "GakuPluginMetadata.h"
 #include "GakuWebPanel.h"
 #include "GakuAutoToolsRegistry.h"
+#include "GakuMotionClock.h"
 
 #include <windows.h>
 
@@ -21,6 +22,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -160,6 +162,12 @@ namespace
 	public:
 		explicit JsonParser(const char* data) : cursor(data) {}
 		bool Parse(Json& out) { Skip(); return Value(out, 0); }
+		bool ParseDocument(Json& out)
+		{
+			if (!Parse(out)) return false;
+			Skip();
+			return *cursor == '\0';
+		}
 	private:
 		const char* cursor = nullptr;
 
@@ -291,8 +299,12 @@ namespace
 
 	bool ParseJson(const std::string& text, Json& out)
 	{
-		JsonParser parser(text.c_str());
-		if (!parser.Parse(out)) return false;
+		if (text.find('\0') != std::string::npos) return false;
+		const size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+		JsonParser parser(text.c_str() + start);
+		Json parsed;
+		if (!parser.ParseDocument(parsed)) return false;
+		out = std::move(parsed);
 		return true;
 	}
 
@@ -415,6 +427,8 @@ namespace
 		void* lightSetType = nullptr;
 		void* lightSetShadows = nullptr;
 		void* lightSetRenderingLayerMask = nullptr;
+		void* lightGetRenderingLayerMask = nullptr;
+		void* lightGetCullingMask = nullptr;
 		void* cameraMain = nullptr;
 		void* cameraGetFov = nullptr;
 		void* cameraGetDepth = nullptr;
@@ -520,6 +534,11 @@ namespace
 		void* (*loadShader)(const char* bundlePathUtf8, const char* assetNameUtf8);
 		void (*releaseBundle)(const char* bundlePathUtf8);
 	};
+	bool IsCompatibleSrmAssetApi(const SrmAssetApiV1& api)
+	{
+		return api.version == kSrmAssetApiVersion && api.size >= sizeof(SrmAssetApiV1) && api.loadShader;
+	}
+
 	SrmAssetApiV1 g_srmAssets{};
 	std::atomic<float> g_mmdRimPower = 0.0f;      // 0 = use material default
 	std::atomic<float> g_mmdRimStrength = 0.8f;
@@ -644,12 +663,20 @@ namespace
 		return InvokeEx(target, method, args).ok;
 	}
 
-	bool ReadBool(void* method, void* target, bool fallback)
+	bool TryReadBool(void* method, void* target, bool& value)
 	{
 		const Invocation result = InvokeEx(target, method, nullptr);
-		if (!result.ok || !result.value || !g_api.unbox) return fallback;
+		if (!result.ok || !result.value || !g_api.unbox) return false;
 		const auto* data = static_cast<const unsigned char*>(g_api.unbox(result.value));
-		return data ? (*data != 0) : fallback;
+		if (!data) return false;
+		value = *data != 0;
+		return true;
+	}
+
+	bool ReadBool(void* method, void* target, bool fallback)
+	{
+		TryReadBool(method, target, fallback);
+		return fallback;
 	}
 
 	void* TransformOf(void* go)
@@ -923,6 +950,8 @@ namespace
 		m.lightSetType = Method(g_api.lightClass, "set_type", 1);
 		m.lightSetShadows = Method(g_api.lightClass, "set_shadows", 1);
 		m.lightSetRenderingLayerMask = Method(g_api.lightClass, "set_renderingLayerMask", 1);
+		m.lightGetRenderingLayerMask = Method(g_api.lightClass, "get_renderingLayerMask", 0);
+		m.lightGetCullingMask = Method(g_api.lightClass, "get_cullingMask", 0);
 		m.transformGetRotation = Method(g_api.transformClass, "get_rotation", 0);
 		g_api.cameraClass = FindClassInImages(classFromName, assemblies, count, assemblyImage, imageName,
 			"UnityEngine.CoreModule.dll", "UnityEngine", "Camera");
@@ -1144,6 +1173,10 @@ namespace
 		// 0=fill 1=key 2=rim(back) 3=top；解析轨道时缓存，避免每帧做小写/查找分配
 		int actorRole = 0;
 		bool resolved = false;
+		// Why a track is (or is not) bound to a scene light. Surfaced in the panel so a
+		// missing light is distinguishable from a pending create or an ambiguous name.
+		std::string bindStatus = "pending";
+		std::string bindNote;
 		void* component = nullptr;
 		void* transform = nullptr;
 		uint32_t componentHandle = 0;
@@ -1238,6 +1271,7 @@ namespace
 	{
 		bool available = false;
 		bool playing = false;
+		bool nativeClock = false;
 		std::string state = "unavailable";
 		double time = 0;
 		double duration = 0;
@@ -1333,7 +1367,7 @@ namespace
 	std::atomic<float> g_ambientLevel{ 0.15f };
 	std::unordered_set<int> g_sceneDimmed;
 	bool IsCreatedLight(int id);
-	int SetSceneLightsEnabledLocked(bool enabled);
+	int SetSceneLightsEnabledLocked(bool enabled, bool trackedOnly = false);
 	void ApplyAmbientDimLocked(bool enabled);
 	std::atomic<ULONGLONG> g_actorPoseStamp{ 0 };
 	bool g_actorEntryRegistered = false;
@@ -1381,6 +1415,7 @@ namespace
 	bool g_follow = false;
 	double g_previewTime = 0;
 	bool g_previewValid = false;
+	bool g_hasTransportSample = false;
 	int g_scanRevision = 0;
 	int g_trackRevision = 0;
 	int g_tickCount = 0;
@@ -1404,7 +1439,7 @@ namespace
 	GakuWebPanelEventSink g_sink = nullptr;
 	void* g_sinkUser = nullptr;
 	GakuWebPanelServiceV1 g_motionPanel{};
-	bool g_motionReady = false;
+	std::atomic<bool> g_motionReady{ false };
 	std::chrono::steady_clock::time_point g_lastTransportPoll{};
 	std::chrono::steady_clock::time_point g_lastMotionServiceRefresh{};
 	ULONGLONG g_lastMotionFailureLog = 0;
@@ -1413,7 +1448,6 @@ namespace
 	// 场景切换检测：旧场景的灯/轨道引用必须立即作废，否则写入已销毁对象会让 GC 崩溃。
 	int g_lastActiveSceneHandle = 0;
 	bool g_hasActiveSceneHandle = false;
-	std::chrono::steady_clock::time_point g_nextSceneCheck{};
 	bool g_pendingAutoRescan = false;
 	std::chrono::steady_clock::time_point g_autoRescanAt{};
 
@@ -1622,7 +1656,7 @@ namespace
 				ReadVec3(m.transformGetEuler, info.transform, info.euler);
 			}
 			ReadInt(m.lightGetType, light, info.type);
-			ReadBool(m.behaviourGetEnabled, light, info.enabled);
+			TryReadBool(m.behaviourGetEnabled, light, info.enabled);
 			ReadFloat(m.lightGetIntensity, light, info.intensity);
 			ReadFloat(m.lightGetRange, light, info.range);
 			ReadFloat(m.lightGetSpotAngle, light, info.angle);
@@ -1744,7 +1778,7 @@ namespace
 		handle = 0;
 	}
 
-	
+
 
 	void DestroyGameObject(void* go)
 	{
@@ -1973,7 +2007,9 @@ namespace
 		ActorParamSet classDefaults;
 		bool classDefaultsCaptured = false;
 		float adaptive = 1.0f;
+		float adaptiveTarget = 1.0f;
 		ULONGLONG adaptiveAt = 0;
+		ULONGLONG adaptiveUpdateAt = 0;
 	};
 
 	ActorLightingRuntime g_actor;
@@ -2008,14 +2044,50 @@ namespace
 	std::atomic<bool> g_mmdMaterialsOn{ false };          // 实际生效状态（主线程发布）
 	struct MmdSwapEntry
 	{
-		void* material;      // 被改写 shader 的共享材质
-		void* originalShader;
+		void* renderer;
+		void* original;
+		void* replacement;
 	};
 	std::vector<MmdSwapEntry> g_mmdSwapped;
 	int g_mmdSceneHandle = 0;
 
 	std::string g_actorMultiStatus = "未启用";
 	std::vector<int> g_actorIdSnapshot;
+	std::vector<std::string> g_actorCharacterSnapshot;      // parallel to g_actorIdSnapshot
+	std::unordered_map<std::string, std::string> g_actorNameByCode; // character code -> display name
+	std::unordered_map<int, std::string> g_actorCharacterByInstance; // Unity InstanceID -> character code
+	struct ActorRigSettings
+	{
+		bool enabled[2]{true, true};
+		float intensity[2]{4.5f, 2.8f};
+	};
+	std::unordered_map<int, ActorRigSettings> g_actorRigSettings; // guarded by g_actorMultiMutex
+
+	// Updated and read under g_mutex. Each sample covers one lamp's position and rotation.
+	struct ActorRigPoseStats
+	{
+		uint64_t written = 0;
+		uint64_t skipped = 0;
+		uint64_t failed = 0;
+	};
+	ActorRigPoseStats g_actorRigPoseStats;
+
+	struct ActorRigPoseCache
+	{
+		void* transform = nullptr;
+		int lightId = 0;
+		Vec3 position{};
+		Vec3 target{};
+		ULONGLONG writtenAt = 0;
+
+		bool NeedsWrite(int id, void* currentTransform, const Vec3& nextPosition, const Vec3& nextTarget, ULONGLONG now) const
+		{
+			// Refresh periodically so an external editor cannot permanently move an actor light.
+			return !transform || lightId != id || transform != currentTransform || now - writtenAt >= 1000 ||
+				position.x != nextPosition.x || position.y != nextPosition.y || position.z != nextPosition.z ||
+				target.x != nextTarget.x || target.y != nextTarget.y || target.z != nextTarget.z;
+		}
+	};
 
 	struct ActorTrack
 	{
@@ -2023,21 +2095,89 @@ namespace
 		void* transform = nullptr; // 根 Transform（缓存；场景切换时整体丢弃）
 		Vec3 boundsCenter{};       // Renderer 包围盒中心（身体位置）
 		Vec3 rootPosition{};
+		bool hasRootPosition = false;
 		float yaw = 0.0f;          // 角色朝向（度），用于把 Key/Rim 放到角色前后
+		std::string character;     // 角色代号（kcna…），取自 Unity 实例 ID 映射或本角色模型名
+		int rootGoId = 0;          // 角色根 GameObject 的 InstanceID
+		int componentId = 0;       // CampusActorController 的 InstanceID（GakuMotion 的 actorInstanceId 可能指它）
 		ULONGLONG lastSeenTick = 0;
 		ULONGLONG lastBoundsTick = 0;
 		ULONGLONG lastQueueTick[kActorRigLightsPerActor]{ 0, 0 };
+		bool rigEnabled[kActorRigLightsPerActor]{ true, true };
+		float rigIntensity[kActorRigLightsPerActor]{ 4.5f, 2.8f };
+		ActorRigPoseCache rigPose[kActorRigLightsPerActor]{};
 		int id = 0;                // 显示用稳定 id（1..N）
 		bool present = false;
 	};
+	void UpdateActorRigRoot(ActorTrack& track, const Vec3& position)
+	{
+		if (track.hasRootPosition && track.lastBoundsTick != 0)
+		{
+			track.boundsCenter.x += position.x - track.rootPosition.x;
+			track.boundsCenter.y += position.y - track.rootPosition.y;
+			track.boundsCenter.z += position.z - track.rootPosition.z;
+		}
+		track.rootPosition = position;
+		track.hasRootPosition = true;
+	}
+
 	std::vector<ActorTrack> g_actors; // 只在 Unity 主线程读写
 	int g_actorIdSerial = 0;
+
+	// Model objects are named like mdl_chr_kcna-base-0000; the code after the prefix
+	// identifies the idol without depending on load order.
+	std::string CharacterCodeFromModelName(const std::string& name)
+	{
+		const size_t at = name.find("mdl_chr_");
+		if (at == std::string::npos) return {};
+		size_t begin = at + 8;
+		size_t end = begin;
+		while (end < name.size() && ((name[end] >= 'a' && name[end] <= 'z') || (name[end] >= '0' && name[end] <= '9'))) ++end;
+		if (end - begin < 3 || end - begin > 8) return {};
+		return name.substr(begin, end - begin);
+	}
+
+	// Reads the actor's own hierarchy. Bounded like ResolveActorCenter and never throws.
+	std::string ReadActorCharacter(void* actor)
+	{
+		if (!actor || !g_api.methods.componentTransform) return {};
+		void* root = InvokeEx(actor, g_api.methods.componentTransform, nullptr).value;
+		if (!root) return {};
+		std::vector<void*> queue{ root };
+		for (size_t index = 0; index < queue.size() && index < 160; ++index)
+		{
+			void* transform = queue[index];
+			if (!transform || !IsAlive(transform)) continue;
+			if (g_api.methods.componentGo)
+			{
+				if (void* go = InvokeEx(transform, g_api.methods.componentGo, nullptr).value)
+				{
+					const std::string code = CharacterCodeFromModelName(GetName(go));
+					if (!code.empty()) return code;
+				}
+			}
+			if (g_api.methods.transformGetChildCount && g_api.methods.transformGetChild)
+			{
+				int count = 0;
+				if (ReadInt(g_api.methods.transformGetChildCount, transform, count))
+				{
+					for (int child = 0; child < count && child < 12; ++child)
+					{
+						void* childArgs[]{ &child };
+						if (void* childTransform = InvokeEx(transform, g_api.methods.transformGetChild, childArgs).value)
+							queue.push_back(childTransform);
+					}
+				}
+			}
+		}
+		return {};
+	}
 
 	bool BuildActorRigLightName(int actorId, int role, std::string& out)
 	{
 		if (actorId <= 0 || role < 0 || role >= kActorRigLightsPerActor) return false;
 		char name[64]{};
-		snprintf(name, sizeof(name), "GakuLTM Actor %02d %s", actorId % 100, role == 0 ? "Key" : "Rim");
+		snprintf(name, sizeof(name), "GakuLTM Actor %02d %s", actorId, role == 0 ? "Key" : "Rim");
 		out = name;
 		return true;
 	}
@@ -2113,7 +2253,7 @@ namespace
 		Color color;
 		ActorRigColor(track.id, role, color);
 		request.color = color;
-		request.intensity = role == 0 ? 4.5f : 2.8f;
+		request.intensity = track.rigIntensity[role];
 		request.range = role == 0 ? 8.0f : 7.0f;
 		request.angle = role == 0 ? 55.0f : 45.0f;
 		Vec3 position, target;
@@ -2195,11 +2335,46 @@ namespace
 			changed = basicChanged || ids != g_actorIdSnapshot;
 			g_actorMultiStatus = status;
 			g_actorIdSnapshot.swap(ids);
+			// Character codes ride along with the id snapshot so the panel thread never
+			// touches g_actors (Unity main thread only).
+			std::vector<std::string> codes;
+			codes.reserve(g_actors.size());
+			for (const ActorTrack& track : g_actors) codes.push_back(track.character);
+			g_actorCharacterSnapshot.swap(codes);
+			for (auto it = g_actorRigSettings.begin(); it != g_actorRigSettings.end(); )
+			{
+				if (std::find(g_actorIdSnapshot.begin(), g_actorIdSnapshot.end(), it->first) == g_actorIdSnapshot.end())
+					it = g_actorRigSettings.erase(it);
+				else ++it;
+			}
 		}
 		g_actorCount.store(count, std::memory_order_relaxed);
 		g_actorRiggedCount.store(rigged, std::memory_order_relaxed);
 		if (changed)
 			Log("[LTM] actor multi: status=%s actors=%d rigged=%d", status.c_str(), count, rigged);
+	}
+
+	// A disabled light reserved by a pending same-name request is not a free slot.
+	bool IsUnreservedLightLocked(const LightInfo& light)
+	{
+		// Cheap rejection first: only a disabled plugin-owned lamp can enter the pool.
+		if (light.enabled || !light.component || g_createdIds.count(light.id) == 0) return false;
+		if (g_actorMultiEnabled.load(std::memory_order_relaxed))
+		{
+			// A rig lamp the user switched off still belongs to that actor; it is not a free slot.
+			std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+			for (const auto& [id, settings] : g_actorRigSettings)
+				for (int role = 0; role < kActorRigLightsPerActor; ++role)
+				{
+					std::string name;
+					if (!settings.enabled[role] && BuildActorRigLightName(id, role, name) && name == light.name) return false;
+				}
+		}
+		return std::none_of(g_createQueue.begin(), g_createQueue.end(), [&](const CreateRequest& request) {
+				return request.name == light.name;
+			}) && std::none_of(g_tracks.begin(), g_tracks.end(), [&](const Track& track) {
+				return track.name == light.name || (track.resolved && track.id == light.id);
+			});
 	}
 
 	// 调用方必须持有 g_mutex。
@@ -2235,8 +2410,32 @@ namespace
 				[&name](const CreateRequest& request) { return request.name == name; }),
 				g_createQueue.end());
 			track.lastQueueTick[role] = 0;
+			track.rigPose[role] = {};
 		}
 		return any;
+	}
+
+	// Allocate missing key lights before spending slots on rim lights.
+	void QueueMissingActorRigLightsLocked(int budget, ULONGLONG now)
+	{
+		const size_t actorCount = std::min(g_actors.size(), static_cast<size_t>(kMaxActorRigs));
+		for (int role = 0; role < kActorRigLightsPerActor && budget > 0; ++role)
+		{
+			for (size_t index = 0; index < actorCount && budget > 0; ++index)
+			{
+				ActorTrack& track = g_actors[index];
+				if (!track.transform) continue;
+				std::string name;
+				if (!BuildActorRigLightName(track.id, role, name)) continue;
+				LightInfo existing;
+				if (FindActorRigLightLocked(name, existing) || std::any_of(g_createQueue.begin(), g_createQueue.end(),
+					[&](const CreateRequest& request) { return request.name == name; })) continue;
+				if (track.lastQueueTick[role] != 0 && now - track.lastQueueTick[role] < kActorRigQueueIntervalMs) continue;
+				track.lastQueueTick[role] = now;
+				g_createQueue.push_back(MakeActorRigRequest(track, role));
+				--budget;
+			}
+		}
 	}
 
 	// 主线程每帧：同步角色表 → 更新位姿 → 维护每角色的灯组。
@@ -2290,7 +2489,7 @@ namespace
 		}
 		std::vector<ActorTrack> expired;
 		for (const ActorTrack& track : g_actors)
-			if (!track.present) expired.push_back(track);
+			if (!track.present && now - track.lastSeenTick >= kActorSeenTtlMs) expired.push_back(track);
 		if (!expired.empty())
 		{
 			{
@@ -2344,6 +2543,7 @@ namespace
 				track.transform = nullptr;
 			if (!track.transform)
 			{
+				track.hasRootPosition = false;
 				Vec3 center;
 				void* root = nullptr;
 				bool fromRenderer = false;
@@ -2357,12 +2557,36 @@ namespace
 			}
 			Vec3 rootPosition;
 			if (ReadVec3(g_api.methods.transformGetPosition, track.transform, rootPosition))
-				track.rootPosition = rootPosition;
+				UpdateActorRigRoot(track, rootPosition);
 			Vec3 euler;
 			if (ReadVec3(g_api.methods.transformGetEuler, track.transform, euler))
 				track.yaw = euler.y;
 			if (track.lastBoundsTick == 0)
 				track.boundsCenter = Vec3{ track.rootPosition.x, track.rootPosition.y + 1.0f, track.rootPosition.z };
+		}
+		{
+			// Resolve each actor's character promptly instead of waiting for its turn in the
+			// rotating bounds pass, otherwise one idol keeps an empty name for seconds.
+			static ULONGLONG lastCharacterPass = 0;
+			if (now - lastCharacterPass >= 500)
+			{
+				lastCharacterPass = now;
+				for (ActorTrack& track : g_actors)
+				{
+					if (!track.character.empty()) continue;
+					if (track.componentId == 0 && track.transform) track.componentId = GetInstanceId(track.component);
+					std::lock_guard<std::mutex> nameLock(g_actorMultiMutex);
+					const auto byId = g_actorCharacterByInstance.find(track.componentId);
+					if (track.componentId != 0 && byId != g_actorCharacterByInstance.end())
+						track.character = byId->second;
+					else
+					{
+						const auto byRoot = g_actorCharacterByInstance.find(track.rootGoId);
+						if (track.rootGoId != 0 && byRoot != g_actorCharacterByInstance.end())
+							track.character = byRoot->second;
+					}
+				}
+			}
 		}
 		{
 			static size_t boundsCursor = 0;
@@ -2380,7 +2604,30 @@ namespace
 					if (ResolveActorCenter(track.component, center, root, fromRenderer))
 					{
 						track.boundsCenter = center;
-						if (root) track.transform = root;
+						if (root && g_api.methods.componentGo)
+						{
+							if (void* rootGo = InvokeEx(root, g_api.methods.componentGo, nullptr).value)
+								track.rootGoId = GetInstanceId(rootGo);
+						}
+						track.componentId = GetInstanceId(track.component);
+						if (track.character.empty())
+						{
+							std::lock_guard<std::mutex> nameLock(g_actorMultiMutex);
+							const auto byId = g_actorCharacterByInstance.find(track.componentId);
+							if (track.componentId != 0 && byId != g_actorCharacterByInstance.end())
+								track.character = byId->second;
+							else
+							{
+								const auto byRoot = g_actorCharacterByInstance.find(track.rootGoId);
+								if (track.rootGoId != 0 && byRoot != g_actorCharacterByInstance.end())
+									track.character = byRoot->second;
+							}
+						}
+						if (root && root != track.transform)
+						{
+							track.transform = root;
+							track.hasRootPosition = false;
+						}
 						track.lastBoundsTick = now;
 					}
 				}
@@ -2392,9 +2639,22 @@ namespace
 		int rigged = 0;
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
-			int budget = ActorRigLightBudget(g_lightLimit.load(std::memory_order_relaxed),
-				static_cast<int>(g_createdIds.size() + g_createQueue.size()),
-				kMaxActorRigs * kActorRigLightsPerActor);
+			{
+				std::lock_guard<std::mutex> settingsLock(g_actorMultiMutex);
+				for (ActorTrack& track : g_actors)
+				{
+					const auto it = g_actorRigSettings.find(track.id);
+					const auto settings = it == g_actorRigSettings.end() ? ActorRigSettings{} : it->second;
+					std::copy_n(settings.enabled, kActorRigLightsPerActor, track.rigEnabled);
+					std::copy_n(settings.intensity, kActorRigLightsPerActor, track.rigIntensity);
+				}
+			}
+			const int freePoolSlots = static_cast<int>(std::count_if(g_lights.begin(), g_lights.end(),
+				[](const LightInfo& light) { return IsUnreservedLightLocked(light) && IsAlive(light.component); }));
+			const int committedSlots = static_cast<int>(g_createdIds.size() + g_createQueue.size());
+			const int budget = ActorRigLightBudget(g_lightLimit.load(std::memory_order_relaxed),
+				std::max(0, committedSlots - freePoolSlots), kMaxActorRigs * kActorRigLightsPerActor);
+			QueueMissingActorRigLightsLocked(budget, now);
 			for (size_t index = 0; index < g_actors.size() && static_cast<int>(index) < kMaxActorRigs; ++index)
 			{
 				ActorTrack& track = g_actors[index];
@@ -2405,34 +2665,46 @@ namespace
 					std::string name;
 					if (!BuildActorRigLightName(track.id, role, name)) continue;
 					LightInfo info;
-					if (!FindActorRigLightLocked(name, info))
-					{
-						if (budget <= 0) continue;
-						if (track.lastQueueTick[role] != 0 &&
-							now - track.lastQueueTick[role] < kActorRigQueueIntervalMs) continue;
-						track.lastQueueTick[role] = now;
-						g_createQueue.push_back(MakeActorRigRequest(track, role));
-						--budget;
-						continue;
-					}
+					if (!FindActorRigLightLocked(name, info)) continue;
 					if (!info.component || !info.transform) continue;
+					if (info.enabled != track.rigEnabled[role] && g_api.methods.behaviourSetEnabled)
+					{
+						bool enabledValue = track.rigEnabled[role];
+						void* enabledArgs[]{ &enabledValue };
+						if (InvokeOk(info.component, g_api.methods.behaviourSetEnabled, enabledArgs))
+							for (LightInfo& light : g_lights) if (light.id == info.id) { light.enabled = enabledValue; break; }
+					}
+					if (std::fabs(info.intensity - track.rigIntensity[role]) > 1e-4f && g_api.methods.lightSetIntensity)
+					{
+						float intensityValue = track.rigIntensity[role];
+						void* intensityArgs[]{ &intensityValue };
+						if (InvokeOk(info.component, g_api.methods.lightSetIntensity, intensityArgs))
+							for (LightInfo& light : g_lights) if (light.id == info.id) { light.intensity = intensityValue; break; }
+					}
 					Vec3 position, target;
 					ComputeActorRigPose(track, role, position, target);
-					const Quat rotation = LookRotationTowards(position, target);
-					float positionValues[3]{ position.x, position.y, position.z };
-					void* positionArgs[]{ positionValues };
-					InvokeOk(info.transform, g_api.methods.transformSetPosition, positionArgs);
-					float rotationValues[4]{ rotation.x, rotation.y, rotation.z, rotation.w };
-					void* rotationArgs[]{ rotationValues };
-					InvokeOk(info.transform, g_api.methods.transformSetRotation, rotationArgs);
-					if (!info.enabled && g_api.methods.behaviourSetEnabled)
+					auto& cache = track.rigPose[role];
+					if (cache.NeedsWrite(info.id, info.transform, position, target, now))
 					{
-						bool value = true;
-						void* enabledArgs[]{ &value };
-						InvokeOk(info.component, g_api.methods.behaviourSetEnabled, enabledArgs);
-						for (LightInfo& light : g_lights)
-							if (light.id == info.id) { light.enabled = true; break; }
+						const Quat rotation = LookRotationTowards(position, target);
+						float positionValues[3]{ position.x, position.y, position.z };
+						void* positionArgs[]{ positionValues };
+						const bool positionWritten = InvokeOk(info.transform, g_api.methods.transformSetPosition, positionArgs);
+						float rotationValues[4]{ rotation.x, rotation.y, rotation.z, rotation.w };
+						void* rotationArgs[]{ rotationValues };
+						const bool rotationWritten = InvokeOk(info.transform, g_api.methods.transformSetRotation, rotationArgs);
+						if (positionWritten && rotationWritten)
+						{
+							cache = { info.transform, info.id, position, target, now };
+							++g_actorRigPoseStats.written;
+						}
+						else
+						{
+							cache = {};
+							++g_actorRigPoseStats.failed;
+						}
 					}
+					else ++g_actorRigPoseStats.skipped;
 					++actorLights;
 				}
 				if (actorLights > 0) ++rigged;
@@ -2448,6 +2720,7 @@ namespace
 	// 调用方必须持有 g_mutex。
 	void ResetActorMultiOnSceneChange()
 	{
+		g_actorRigPoseStats = {};
 		g_actors.clear();
 		ClearActorSeen();
 		g_actorMultiReacquire.store(true, std::memory_order_relaxed);
@@ -2718,31 +2991,48 @@ namespace
 	}
 
 	// 环境自适应：场景越暗，附加光倍率越高，保证人物在暗场也能被补光；亮场则收敛。
+	float ActorAdaptiveTarget(float average)
+	{
+		if (average <= 0.05f) return 1.8f;
+		if (average < 0.2f) return 1.8f - (average - 0.05f) / 0.15f * 0.3f;
+		if (average < 0.6f) return 1.5f - (average - 0.2f) / 0.4f * 0.25f;
+		if (average < 2.0f) return 1.25f - (average - 0.6f) / 1.4f * 0.35f;
+		return 0.9f;
+	}
+
+	float SmoothActorAdaptive(float current, float target, ULONGLONG elapsedMs)
+	{
+		const float step = 1.0f - std::exp(-static_cast<float>(std::min<ULONGLONG>(elapsedMs, 100)) / 450.0f);
+		return current + (target - current) * step;
+	}
+
+	float SampleNativeLightIntensityLocked()
+	{
+		float sum = 0.0f;
+		int count = 0;
+		for (const LightInfo& light : g_lights)
+		{
+			if (!light.component || g_createdIds.count(light.id)) continue;
+			if (!light.enabled && !g_sceneDimmed.count(light.id)) continue;
+			if (!std::isfinite(light.intensity)) continue;
+			sum += std::max(0.0f, light.intensity);
+			++count;
+		}
+		return count ? sum / static_cast<float>(count) : 0.0f;
+	}
+
 	float ComputeActorAdaptive()
 	{
 		const ULONGLONG now = GetTickCount64();
-		if (g_actor.adaptiveAt != 0 && now - g_actor.adaptiveAt < 2000) return g_actor.adaptive;
-		g_actor.adaptiveAt = now;
-		float sum = 0.0f;
-		int count = 0;
+		if (g_actor.adaptiveAt == 0 || now - g_actor.adaptiveAt >= 2000)
 		{
+			g_actor.adaptiveAt = now;
 			std::lock_guard<std::mutex> lock(g_mutex);
-			for (const LightInfo& light : g_lights)
-			{
-				if (!light.enabled || !light.component) continue;
-				if (g_createdIds.count(light.id)) continue; // 自建预设灯不算“环境”
-				sum += std::max(0.0f, light.intensity);
-				++count;
-			}
+			g_actor.adaptiveTarget = ActorAdaptiveTarget(SampleNativeLightIntensityLocked());
 		}
-		const float avg = count > 0 ? sum / static_cast<float>(count) : 0.0f;
-		float factor = 1.0f;
-		if (avg < 0.05f) factor = 1.8f;
-		else if (avg < 0.2f) factor = 1.8f - (avg - 0.05f) / 0.15f * 0.3f;
-		else if (avg < 0.6f) factor = 1.5f - (avg - 0.2f) / 0.4f * 0.25f;
-		else if (avg < 2.0f) factor = 1.25f - (avg - 0.6f) / 1.4f * 0.25f;
-		else factor = 0.9f;
-		g_actor.adaptive = std::clamp(factor, 0.7f, 2.0f);
+		const auto elapsed = g_actor.adaptiveUpdateAt ? now - g_actor.adaptiveUpdateAt : 0;
+		g_actor.adaptiveUpdateAt = now;
+		g_actor.adaptive = SmoothActorAdaptive(g_actor.adaptive, g_actor.adaptiveTarget, elapsed);
 		g_actorAdaptiveFactor.store(g_actor.adaptive, std::memory_order_relaxed);
 		return g_actor.adaptive;
 	}
@@ -2864,6 +3154,12 @@ namespace
 		const ULONGLONG changed = g_lastSceneChangeTick.load(std::memory_order_relaxed);
 		if (changed == 0) return false;
 		return GetTickCount64() - changed < 3000;
+	}
+
+	float ActorAdditiveWithFill(float baseline, float requested, float adaptive)
+	{
+		if (!std::isfinite(baseline)) baseline = 1.0f;
+		return std::clamp(baseline + requested * adaptive, 0.0f, 4.0f);
 	}
 
 	void MaintainActorLighting()
@@ -2993,186 +3289,6 @@ namespace
 	}
 
 	// 从 <plugins>/GakuLTM/mmd.bundle 加载外部 MMD 材质 shader（LoadAllAssets 后按类型挑 Shader）。
-	// 从已加载的 AssetBundle 里取出 Shader。
-	std::string GameUnityVersion();
-
-	bool MmdBundleVersionMatches(const std::wstring& path)
-	{
-		std::ifstream file(std::filesystem::path(path), std::ios::binary);
-		if (!file) return false;
-		char header[512]{};
-		file.read(header, sizeof(header) - 1);
-		const std::string text(header, static_cast<size_t>(file.gcount()));
-		const size_t pos = text.find("6000.");
-		if (pos == std::string::npos) { Log("[LTM] mmd bundle: version header not found"); return false; }
-		size_t end = pos;
-		while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '.')) ++end;
-		const std::string bundleVersion = text.substr(pos, end - pos);
-		const std::string gameVersion = GameUnityVersion();
-		const bool match = !gameVersion.empty() && bundleVersion == gameVersion;
-		if (!match)
-			Log("[LTM] mmd bundle: Unity version mismatch bundle=%s game=%s (refusing to load)",
-				bundleVersion.c_str(), gameVersion.c_str());
-		return match;
-	}
-	void ExtractShaderFromBundle(void* bundle)
-	{
-		if (!bundle) return;
-		void* bundleClass = FindClassAnywhere("UnityEngine", "AssetBundle");
-		if (!bundleClass) return;
-		g_mmdBundleExtracted = true;
-		static void* loadAsset = nullptr;
-		static void* loadAll = nullptr;
-		static void* getAll = nullptr;
-		if (!loadAsset) loadAsset = Method(bundleClass, "LoadAsset", 1);
-		if (!loadAll) loadAll = Method(bundleClass, "LoadAllAssets", 0);
-		if (!getAll) getAll = Method(bundleClass, "GetAllAssetNames", 0);
-		if (getAll)
-		{
-			const Invocation namesResult = InvokeEx(bundle, getAll, nullptr);
-			void* namesArray = namesResult.ok ? namesResult.value : nullptr;
-			if (namesArray && g_api.arrayLength)
-			{
-				const uintptr_t count = g_api.arrayLength(namesArray);
-				void** items = reinterpret_cast<void**>(static_cast<char*>(namesArray) + 0x20);
-				for (uintptr_t i = 0; i < count && i < 32; ++i)
-					if (items[i]) Log("[LTM] mmd bundle: asset '%s'", GetName(items[i]).c_str());
-			}
-		}
-		if (loadAsset && g_api.stringNew)
-		{
-			const char* names[] = { "Assets/GakuLTM/MmdLight.shader", "MmdLight", "MmdLight.shader" };
-			for (const char* want : names)
-			{
-				void* text = g_api.stringNew(want);
-				if (!text) continue;
-				void* args[]{ text };
-				const Invocation asset = InvokeEx(bundle, loadAsset, args);
-				void* item = asset.ok ? asset.value : nullptr;
-				if (item) { g_mmdBundleShader = item; Log("[LTM] mmd bundle: LoadAsset('%s') ok", want); break; }
-			}
-		}
-		if (!g_mmdBundleShader && loadAll)
-		{
-			const Invocation assets = InvokeEx(bundle, loadAll, nullptr);
-			void* assetsArray = assets.ok ? assets.value : nullptr;
-			if (assetsArray && g_api.arrayLength)
-			{
-				const uintptr_t count = g_api.arrayLength(assetsArray);
-				void** items = reinterpret_cast<void**>(static_cast<char*>(assetsArray) + 0x20);
-				for (uintptr_t i = 0; i < count; ++i)
-				{
-					void* item = items[i];
-					if (!item) continue;
-					void* klass = g_api.objectClassOf(item);
-					for (int depth = 0; klass && depth < 8; ++depth)
-					{
-						if (klass == g_api.shaderClass) { g_mmdBundleShader = item; break; }
-						klass = g_api.classParent ? g_api.classParent(klass) : nullptr;
-					}
-					if (g_mmdBundleShader) break;
-				}
-			}
-		}
-		if (g_mmdBundleShader)
-			Log("[LTM] mmd bundle: shader loaded '%s'", GetName(g_mmdBundleShader).c_str());
-		else
-			Log("[LTM] mmd bundle: no Shader asset");
-	}
-
-	// 用 LoadFromFileAsync 打开 bundle（IL2CPP 里 LoadFromFile 被裁剪），之后每帧轮询。
-	void StartMmdBundleLoad()
-	{
-		if (!g_mmdBundleLoadAllowed.load(std::memory_order_relaxed)) return;
-		if (g_mmdBundleRequest || g_mmdBundle || g_mmdBundleTried) return;
-		g_mmdBundleTried = true;
-		const std::wstring path = g_dataDir + L"\\mmd.bundle";
-		std::error_code error;
-		if (!std::filesystem::exists(std::filesystem::path(path), error))
-		{
-			Log("[LTM] mmd bundle: not found");
-			return;
-		}
-		if (!MmdBundleVersionMatches(path)) { Log("[LTM] mmd bundle: version mismatch, abort"); return; }
-		void* bundleClass = FindClassAnywhere("UnityEngine", "AssetBundle");
-		if (!bundleClass) { Log("[LTM] mmd bundle: class missing"); return; }
-		static void* loadAsync = nullptr;
-		if (!loadAsync) loadAsync = Method(bundleClass, "LoadFromFileAsync", 1);
-		if (!loadAsync || !g_api.stringNew) { Log("[LTM] mmd bundle: LoadFromFileAsync missing"); return; }
-		// 宽字符路径必须转 UTF-8（按字节强转会变成乱码路径）。
-		const int needed = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
-		std::string narrow(static_cast<size_t>(needed > 0 ? needed : 0), '\0');
-		if (needed > 0)
-			WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), narrow.data(), needed, nullptr, nullptr);
-		void* text = g_api.stringNew(narrow.c_str());
-		if (!text) return;
-		void* args[]{ text };
-		const Invocation request = InvokeEx(nullptr, loadAsync, args);
-		g_mmdBundleRequest = request.ok ? request.value : nullptr;
-		Log("[LTM] mmd bundle: request=%p path=%s", g_mmdBundleRequest, narrow.c_str());
-	}
-
-	void PollMmdBundle()
-	{
-		if (!g_mmdBundleRequest || g_mmdBundle) return;
-		static void* getAssetBundle = nullptr;
-		static void* getIsDone = nullptr;
-		if (!getAssetBundle)
-		{
-			void* requestClass = FindClassAnywhere("UnityEngine", "AssetBundleCreateRequest");
-			if (!requestClass) return;
-			getAssetBundle = Method(requestClass, "get_assetBundle", 0);
-			getIsDone = Method(requestClass, "get_isDone", 0);
-			if (!getIsDone)
-			{
-				void* asyncClass = FindClassAnywhere("UnityEngine", "AsyncOperation");
-				if (asyncClass) getIsDone = Method(asyncClass, "get_isDone", 0);
-			}
-		}
-		if (!getAssetBundle || !getIsDone) return;
-		bool done = false;
-		const bool readOk = ReadBool(getIsDone, g_mmdBundleRequest, done);
-		static int pollLogs = 0;
-		if (pollLogs < 6)
-		{
-			++pollLogs;
-			Log("[LTM] mmd bundle poll: ok=%d done=%d alive=%d", readOk ? 1 : 0, done ? 1 : 0, IsAlive(g_mmdBundleRequest) ? 1 : 0);
-		}
-		if (!readOk || !done) return;
-		const Invocation result = InvokeEx(g_mmdBundleRequest, getAssetBundle, nullptr);
-		void* bundle = result.ok ? result.value : nullptr;
-		if (!bundle) return;
-		g_mmdBundle = bundle;
-		ExtractShaderFromBundle(bundle);
-	}
-
-	std::string GameUnityVersion();
-	bool MmdBundleVersionMatches(const std::wstring& path);
-
-	// AssetBundle 必须与游戏 Unity 版本一致，否则加载 shader 会直接崩。
-	// 读 bundle 头里的 UnityFS 版本串（如 6000.0.77f1）与运行版本比对。
-	std::string GameUnityVersion();
-
-
-
-	std::string GameUnityVersion()
-	{
-		static std::string cached;
-		if (!cached.empty()) return cached;
-		void* appClass = FindClassAnywhere("UnityEngine", "Application");
-		if (appClass)
-		{
-			void* getter = Method(appClass, "get_unityVersion", 0);
-			if (getter)
-			{
-				const Invocation result = InvokeEx(nullptr, getter, nullptr);
-				if (result.ok && result.value) cached = ManagedString(result.value);
-			}
-		}
-		if (cached.empty()) cached = "6000.0.77f1";
-		return cached;
-	}
-
 	void* EnsureMmdShaderViaSrm()
 	{
 		if (g_mmdBundleShader)
@@ -3191,7 +3307,7 @@ namespace
 			SrmAssetApiV1 api{};
 			const GakuStatus status = g_host->queryService(g_host->hostContext, kSrmAssetService,
 				kSrmAssetApiVersion, sizeof(api), &api);
-			if (status != GAKU_OK || !api.loadShader)
+			if (status != GAKU_OK || !IsCompatibleSrmAssetApi(api))
 			{
 				Log("[LTM] srm assets: unavailable status=%d load=%p", static_cast<int>(status), api.loadShader);
 				return nullptr;
@@ -3207,7 +3323,7 @@ namespace
 			Log("[LTM] srm assets: bundle missing");
 			return nullptr;
 		}
-		if (!MmdBundleVersionMatches(wide)) return nullptr;
+
 		const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
 		std::string path(static_cast<size_t>(needed > 0 ? needed : 0), '\0');
 		if (needed > 0)
@@ -3232,32 +3348,7 @@ namespace
 
 	void* ResolveMmdShader()
 	{
-		if (g_mmdBundleShader) return g_mmdBundleShader;
-		StartMmdBundleLoad();
-		if (g_mmdBundleShader) return g_mmdBundleShader;
-		static void* cached = nullptr;
-		if (cached) return cached;
-		if (!g_api.objectClass || !g_api.objectClassOf || !g_api.shaderTypeObject) return nullptr;
-		static void* findAllAll = nullptr;
-		if (!findAllAll) findAllAll = Method(g_api.objectClass, "FindObjectsOfTypeAll", 1);
-		if (!findAllAll) return nullptr;
-		void* args[]{ g_api.shaderTypeObject };
-		const Invocation result = InvokeEx(nullptr, findAllAll, args);
-		void* array = result.ok ? result.value : nullptr;
-		if (!array || !g_api.arrayLength) return nullptr;
-		const uintptr_t count = g_api.arrayLength(array);
-		void** items = reinterpret_cast<void**>(static_cast<char*>(array) + 0x20);
-		const char* preferred[] = { "Environment/Ground", "Environment/Default", "Campus/Actor/Default" };
-		for (const char* want : preferred)
-		{
-			for (uintptr_t index = 0; index < count; ++index)
-			{
-				void* shader = items[index];
-				if (!shader) continue;
-				if (GetName(shader) == want) { cached = shader; Log("[LTM] mmd shader = %s", want); return cached; }
-			}
-		}
-		return nullptr;
+		return EnsureMmdShaderViaSrm();
 	}
 
 	// 把我们灯光的方向/颜色推给外部 shader（10Hz，调用方已限频）。
@@ -3459,15 +3550,18 @@ namespace
 
 	void RestoreMmdMaterials()
 	{
-		static void* setShader = nullptr;
-		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
-		for (auto& entry : g_mmdSwapped)
-		{
-			if (!IsAlive(entry.material) || !IsAlive(entry.originalShader)) continue;
-			void* args[]{ entry.originalShader };
-			InvokeOk(entry.material, setShader, args);
-		}
-		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu materials)", g_mmdSwapped.size());
+		if (g_api.methods.rendererSetSharedMaterial)
+			for (auto& entry : g_mmdSwapped)
+			{
+				bool restored = false;
+				if (IsAlive(entry.renderer) && IsAlive(entry.original))
+				{
+					void* args[]{ entry.original };
+					restored = InvokeOk(entry.renderer, g_api.methods.rendererSetSharedMaterial, args);
+				}
+				if (restored) DestroyGameObject(entry.replacement);
+			}
+		if (!g_mmdSwapped.empty()) Log("[LTM] mmd materials restored (%zu)", g_mmdSwapped.size());
 		g_mmdSwapped.clear();
 		g_mmdSceneHandle = 0;
 		g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
@@ -3477,61 +3571,71 @@ namespace
 	void ApplyMmdMaterials()
 	{
 		RestoreMmdMaterials();
-		if (!g_mmdBundleShader)
-		{
-			if (!g_mmdBundleLoadAllowed.load(std::memory_order_relaxed))
-			{
-				Log("[LTM] mmd materials: disabled (bundle loading off)");
-				g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-				return;
-			}
-			if (g_mmdBundleRequest || !g_mmdBundleTried) { Log("[LTM] mmd materials: waiting for bundle shader"); return; }
-			Log("[LTM] mmd materials: skipped (no bundle shader)");
-			g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-			return;
-		}
 		void* actor = g_actorPointer.load(std::memory_order_relaxed);
 		if (!actor || !IsAlive(actor)) { Log("[LTM] mmd materials: no actor"); return; }
 		void* shader = ResolveMmdShader();
-		if (!IsAlive(shader)) { Log("[LTM] mmd materials: shader unavailable"); return; }
+		if (!IsAlive(shader))
+		{
+			Log("[LTM] mmd materials: shader unavailable");
+			g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
+			return;
+		}
+		if (!g_api.methods.materialCtor || !g_api.methods.rendererSetSharedMaterial) return;
 
-		static void* getMaterials = nullptr;
-		static void* getShader = nullptr;
-		static void* setShader = nullptr;
-		static void* hasProperty = nullptr;
-		if (!getMaterials) getMaterials = Method(g_api.rendererClass, "get_sharedMaterials", 0);
-		if (!getShader) getShader = Method(g_api.materialClass, "get_shader", 0);
-		if (!setShader) setShader = StringPropertyMethod(g_api.materialClass, "set_shader", 1);
-		if (!hasProperty) hasProperty = Method(g_api.materialClass, "HasProperty", 1);
-		if (!getMaterials || !getShader || !setShader) { Log("[LTM] mmd materials: api missing"); return; }
+		static void* getSharedMaterial = nullptr;
+		static void* getMainTexture = nullptr;
+		static void* getColor = nullptr;
+		static void* setTexture = nullptr;
+		static void* setColor = nullptr;
+		if (!getSharedMaterial) getSharedMaterial = Method(g_api.rendererClass, "get_sharedMaterial", 0);
+		if (!getMainTexture) getMainTexture = Method(g_api.materialClass, "get_mainTexture", 0);
+		if (!getColor) getColor = Method(g_api.materialClass, "get_color", 0);
+		if (!setTexture) setTexture = StringPropertyMethod(g_api.materialClass, "SetTexture", 2);
+		if (!setColor) setColor = StringPropertyMethod(g_api.materialClass, "SetColor", 2);
+		if (!getSharedMaterial || !getMainTexture || !setTexture || !setColor) { Log("[LTM] mmd materials: api missing"); return; }
 
 		std::vector<void*> renderers;
 		CollectActorRenderers(actor, renderers);
 		int swapped = 0;
-		for (size_t index = 0; index < renderers.size(); ++index)
+		for (size_t index = 0; index < renderers.size() && swapped < 8; ++index)
 		{
 			void* renderer = renderers[index];
 			if (!IsAlive(renderer)) continue;
-			const Invocation slots = InvokeEx(renderer, getMaterials, nullptr);
-			if (!slots.ok || !slots.value || !g_api.arrayLength) continue;
-			const auto count = g_api.arrayLength(slots.value);
-			if (count == 0 || count > 16) continue;
-			void** items = reinterpret_cast<void**>(static_cast<char*>(slots.value) + 0x20);
-			for (uintptr_t slot = 0; slot < count; ++slot)
+			const Invocation original = InvokeEx(renderer, getSharedMaterial, nullptr);
+			void* originalMaterial = original.ok ? original.value : nullptr;
+			if (!IsAlive(originalMaterial)) continue;
+			const std::string name = GetName(originalMaterial);
+			if (!name.starts_with("m_bdy")) continue;
+
+			void* texture = InvokeEx(originalMaterial, getMainTexture, nullptr).value;
+			if (!IsAlive(texture)) { Log("[LTM] mmd renderer[%zu]: base texture unavailable, skipped", index); continue; }
+			Color tint{ 1, 1, 1, 1 };
+			ReadColor(getColor, originalMaterial, tint);
+
+			void* material = g_api.objectNew(g_api.materialClass);
+			if (!material) continue;
+			void* ctorArgs[]{ shader };
+			if (!InvokeOk(material, g_api.methods.materialCtor, ctorArgs)) { DestroyGameObject(material); continue; }
+
+			void* texName = g_api.stringNew ? g_api.stringNew("_MainTex") : nullptr;
+			void* colName = g_api.stringNew ? g_api.stringNew("_Color") : nullptr;
+			void* texArgs[]{ texName, texture };
+			void* colArgs[]{ colName, &tint };
+			if (!texName || !colName || !InvokeOk(material, setTexture, texArgs) ||
+				!InvokeOk(material, setColor, colArgs) || !UpdateMmdMaterialParameters(material))
 			{
-				void* material = items[slot];
-				if (!IsAlive(material)) continue;
-				const std::string name = GetName(material);
-				if (!name.starts_with("m_bdy")) continue;
-				void* originalShader = InvokeEx(material, getShader, nullptr).value;
-				if (!IsAlive(originalShader)) continue;
-				if (originalShader == shader) continue;
-				void* args[]{ shader };
-				if (!InvokeOk(material, setShader, args)) { Log("[LTM] mmd material[%zu]: set_shader failed", slot); continue; }
-				UpdateMmdMaterialParameters(material);
-				g_mmdSwapped.push_back({ material, originalShader });
-				++swapped;
+				Log("[LTM] mmd renderer[%zu]: material setup failed", index);
+				DestroyGameObject(material);
+				continue;
 			}
+			void* setArgs[]{ material };
+			if (!InvokeOk(renderer, g_api.methods.rendererSetSharedMaterial, setArgs))
+			{
+				DestroyGameObject(material);
+				continue;
+			}
+			g_mmdSwapped.push_back({ renderer, originalMaterial, material });
+			++swapped;
 		}
 		g_mmdSceneHandle = g_lastActiveSceneHandle;
 		g_mmdMaterialsOn.store(!g_mmdSwapped.empty(), std::memory_order_relaxed);
@@ -3540,35 +3644,21 @@ namespace
 		Log("[LTM] mmd materials swapped=%d renderers=%zu", swapped, renderers.size());
 	}
 
+	void ClearMmdMaterialsOnSceneChange()
+	{
+		// Renderers and shader assets may already have been unloaded.
+		g_mmdSwapped.clear();
+		g_mmdSceneHandle = 0;
+		g_mmdBundleShader = nullptr;
+		g_mmdMaterialsOn.store(false, std::memory_order_relaxed);
+		g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
+	}
+
 	void MaintainMmdMaterials()
 	{
-		// 场景切换：立即还原并关闭请求，避免在卸载过程中继续写材质
-		if (ActorSuspendedBySceneChange())
-		{
-			if (g_mmdMaterialsOn.load(std::memory_order_relaxed))
-			{
-				RestoreMmdMaterials();
-				Log("[LTM] mmd materials: released on scene change");
-			}
-			// SRM 会随场景卸载 bundle，缓存的 shader 指针必须作废
-			g_mmdBundleShader = nullptr;
-			g_mmdMaterialsRequested.store(false, std::memory_order_relaxed);
-			return;
-		}
+		if (ActorSuspendedBySceneChange()) return;
 		const bool want = g_mmdMaterialsRequested.load(std::memory_order_relaxed);
 		const bool have = g_mmdMaterialsOn.load(std::memory_order_relaxed);
-		if (want && !have)
-		{
-			// 结论（2026-12-05）：本构建加载外部 AssetBundle（哪怕只含 TextAsset）都会在
-			// UnityPlayer 内崩溃，SRM 与自建路径一致，与 shader/管线无关。
-			// 因此外部加载保持禁用，保证绝不崩溃；加载路径代码保留待引擎/loader 修复后启用。
-			static bool loggedDisabled = false;
-			if (!loggedDisabled)
-			{
-				loggedDisabled = true;
-				Log("[LTM] mmd materials: external bundle loading disabled (LoadFromFile missing, LoadFromMemory crashes, LoadFromFileAsync never completes; request object stays alive)");
-			}
-		}
 		if (want && have)
 		{
 			static ULONGLONG lastGlobals = 0;
@@ -3577,7 +3667,7 @@ namespace
 			{
 				lastGlobals = now;
 				UpdateMmdLightingGlobals();
-				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.material);
+				for (const auto& entry : g_mmdSwapped) UpdateMmdMaterialParameters(entry.replacement);
 			}
 			return;
 		}
@@ -3626,7 +3716,7 @@ namespace
 			baseAdditive = g_actor.nativeSets[0].nativeAdditive;
 		else if (g_actor.classDefaultsCaptured && g_actor.classDefaults.additiveValid)
 			baseAdditive = g_actor.classDefaults.nativeAdditive;
-		const float finalAdditive = std::clamp(baseAdditive + requested * adaptive, 0.0f, 4.0f);
+		const float finalAdditive = ActorAdditiveWithFill(baseAdditive, requested, adaptive);
 		const bool overrideWritten = ParameterSetOverride(g_actor.additive, true);
 		const bool valueWritten = ParameterSetFloat(g_actor.additive, finalAdditive);
 		// 场景已切换时立即丢弃原生参数集，避免写已卸载对象（0.9.85 崩溃修复）。
@@ -3639,7 +3729,8 @@ namespace
 			g_actorNativeCount.store(0, std::memory_order_relaxed);
 		}
 		for (const ActorParamSet& native : g_actor.nativeSets)
-			if (native.additiveValid) WriteFloatParam(native.additive, finalAdditive);
+			if (native.additiveValid)
+				WriteFloatParam(native.additive, ActorAdditiveWithFill(native.nativeAdditive, requested, adaptive));
 		// v0.9.87：人物 toon 光照默认完全不覆盖（颜色/角度/轮廓交还游戏原生），
 		// 只保留 additiveLightScale 附加光通道。这样头发/皮肤走原生着色，
 		// 发束之间不会出现「一半被我们的光染、一半还是原生」的生硬过渡。
@@ -3971,7 +4062,7 @@ namespace
 			if (!info.transform) continue;
 			ReadInt(m.lightGetType, light, info.type);
 			if (info.type == 1) continue;
-			ReadBool(m.behaviourGetEnabled, light, info.enabled);
+			TryReadBool(m.behaviourGetEnabled, light, info.enabled);
 			ReadFloat(m.lightGetIntensity, light, info.intensity);
 			if (!info.enabled || !(info.intensity > 0.01f)) continue;
 			ReadFloat(m.lightGetRange, light, info.range);
@@ -4016,7 +4107,7 @@ namespace
 			if (!info.transform || !IsAlive(info.transform)) continue;
 			ReadInt(g_api.methods.lightGetType, light, info.type);
 			if (info.type == 1) continue;
-			ReadBool(g_api.methods.behaviourGetEnabled, light, info.enabled);
+			TryReadBool(g_api.methods.behaviourGetEnabled, light, info.enabled);
 			if (!info.enabled) continue;
 			ReadFloat(g_api.methods.lightGetIntensity, light, info.intensity);
 			if (!(info.intensity > 0.01f)) continue;
@@ -4372,6 +4463,11 @@ namespace
 		}
 	}
 
+	float ResolveCreateIntensity(float intensity)
+	{
+		return std::isfinite(intensity) && intensity >= 0.0f ? intensity : 0.0f;
+	}
+
 	int CreateLight(const CreateRequest& request, LightInfo* outInfo = nullptr)
 	{
 		Methods& m = g_api.methods;
@@ -4409,7 +4505,7 @@ namespace
 		{
 			for (const LightInfo& existing : g_lights)
 			{
-				if (!g_createdIds.count(existing.id) || existing.enabled) continue;
+				if (!IsUnreservedLightLocked(existing)) continue;
 				if (!existing.component || !IsAlive(existing.component)) continue;
 				lightOverride = existing.component;
 				goOverride = GetGameObject(existing.component);
@@ -4626,10 +4722,9 @@ namespace
 		}
 		const int type = request.point ? 2 : 0;
 		float color[4]{ request.color.r, request.color.g, request.color.b, 1.0f };
-		float intensity = request.intensity;
+		float intensity = ResolveCreateIntensity(request.intensity);
 		float range = request.range;
 		float angle = request.angle;
-		if (!(intensity > 0.01f)) intensity = 8.0f;
 		if (!(range > 0.01f)) range = 22.0f;
 		if (!(angle > 1.0f)) angle = 55.0f;
 		int shadows = 0;
@@ -4661,7 +4756,7 @@ namespace
 		if (syntheticPrepared && m.gameObjectGetActive)
 		{
 			bool createdActive = false;
-			ReadBool(m.gameObjectGetActive, clone, createdActive);
+			TryReadBool(m.gameObjectGetActive, clone, createdActive);
 			Log("[LTM] synthetic beam activation clone=%p active=%d setActive=%p", clone, createdActive ? 1 : 0, m.setActive);
 		}
 
@@ -4675,7 +4770,7 @@ namespace
 			}
 			float actualIntensity = -1.0f;
 			ReadFloat(m.lightGetIntensity, light, actualIntensity);
-			if (fabsf(actualIntensity - intensity) > 0.01f)
+			if (!syntheticPrepared && fabsf(actualIntensity - intensity) > 0.0001f)
 			{
 				void* intensityArgs[]{ &intensity };
 				InvokeEx(light, m.lightSetIntensity, intensityArgs);
@@ -4684,7 +4779,7 @@ namespace
 			int actualType = -1;
 			ReadInt(m.lightGetType, light, actualType);
 			char line[256]{};
-			snprintf(line, sizeof(line), "name='%s' intensity=%.2f type=%d",
+			snprintf(line, sizeof(line), "name='%s' intensity=%.6f type=%d",
 				GetName(light).c_str(), actualIntensity, actualType);
 			g_lastCreateVerify = line;
 			Log("[LTM] create verify %s -> %s", request.name.c_str(), line);
@@ -4845,7 +4940,7 @@ namespace
 			}
 			if (info.transform) info.path = BuildPath(info.transform);
 			ReadInt(m.lightGetType, light, info.type);
-			ReadBool(m.behaviourGetEnabled, light, info.enabled);
+			TryReadBool(m.behaviourGetEnabled, light, info.enabled);
 			ReadFloat(m.lightGetIntensity, light, info.intensity);
 			ReadFloat(m.lightGetRange, light, info.range);
 			ReadFloat(m.lightGetSpotAngle, light, info.angle);
@@ -4880,7 +4975,6 @@ namespace
 					if (existing.id != id) continue;
 					info.componentHandle = existing.componentHandle;
 					info.transformHandle = existing.transformHandle;
-					existing = info;
 					break;
 				}
 			}
@@ -4932,9 +5026,7 @@ namespace
 		for (auto it = g_retiredLightHandles.begin(); it != g_retiredLightHandles.end(); )
 		{
 			if (!force && g_tickCount < it->releaseAfterTick) { ++it; continue; }
-			const bool componentAlive = it->component && IsAlive(it->component);
-			const bool transformAlive = it->transform && IsAlive(it->transform);
-			if (!force && (componentAlive || transformAlive))
+			if (!force && ((it->component && IsAlive(it->component)) || (it->transform && IsAlive(it->transform))))
 			{
 				// Destroy 可能因场景卸载/Unity 时序延后；继续持有句柄，不冒险释放。
 				++it;
@@ -4944,6 +5036,31 @@ namespace
 			UnrootHandle(it->transformHandle);
 			it = g_retiredLightHandles.erase(it);
 		}
+	}
+
+	void ClearSceneLightReferencesLocked()
+	{
+		// Release handle IDs only. Unity objects may already be unloaded.
+		for (LightInfo& light : g_lights)
+		{
+			UnrootHandle(light.componentHandle);
+			UnrootHandle(light.transformHandle);
+			UnrootHandle(light.beamHandle);
+			UnrootHandle(light.beamRendererHandle);
+			UnrootHandle(light.beamMaterialHandle);
+		}
+		g_lights.clear();
+		CollectRetiredLightHandlesLocked(true);
+		g_deferredCreates.clear();
+	}
+
+	void InvalidateCreatedLightStateLocked(int id, bool relative)
+	{
+		// Creation can reconfigure an existing Unity instance without changing its ID.
+		g_snapshots.erase(id);
+		g_appliedStatic.erase(id);
+		g_appliedPose.erase(id);
+		if (!relative) g_rigOffsets.erase(id);
 	}
 
 	// ------------------------------------------------------------ queues
@@ -4967,7 +5084,7 @@ namespace
 				const bool invoked = g_api.methods.behaviourSetEnabled &&
 					InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args);
 				bool actual = light.enabled;
-				if (ReadBool(g_api.methods.behaviourGetEnabled, light.component, actual))
+				if (TryReadBool(g_api.methods.behaviourGetEnabled, light.component, actual))
 					light.enabled = actual;
 				else if (invoked)
 					light.enabled = false;
@@ -4977,16 +5094,16 @@ namespace
 			}
 		}
 
-		// 一次最多建 2 盏，避免 URP 着色器变体集中加载造成卡顿。
-		int createdThisTick = 0;
-		while (!g_createQueue.empty() && createdThisTick < 2)
+		// Bound attempts as well as successful creations to limit work on the Unity thread.
+		constexpr int kMaxCreateAttemptsPerTick = 2;
+		for (int attempt = 0; attempt < kMaxCreateAttemptsPerTick && !g_createQueue.empty(); ++attempt)
 		{
 			CreateRequest request = std::move(g_createQueue.front());
 			g_createQueue.erase(g_createQueue.begin());
 			const bool reusable = !request.name.empty() && std::any_of(
 				g_lights.begin(), g_lights.end(), [&](const LightInfo& light) {
 					return g_createdIds.count(light.id) != 0 &&
-						(light.name == request.name || !light.enabled) &&
+						(light.name == request.name || IsUnreservedLightLocked(light)) &&
 						light.component && IsAlive(light.component);
 				});
 			if (static_cast<int>(g_createdIds.size()) >= g_lightLimit.load(std::memory_order_relaxed) && !reusable)
@@ -4999,23 +5116,17 @@ namespace
 			if (id)
 			{
 				g_createdIds.insert(id);
+				InvalidateCreatedLightStateLocked(id, request.relative);
 				bool exists = false;
 				for (LightInfo& existing : g_lights)
 				{
 					if (existing.id != id) continue;
-					// 复用旧灯时 CreateLight 会把 Unity 对象改名：缓存条目必须同步，
-					// 否则按名字查找的消费者（多人打光的 Key/Rim 灯）永远找不到它。
-					existing.name = created.name;
-					existing.path = created.path;
-					existing.component = created.component;
-					existing.transform = created.transform;
-					existing.enabled = created.enabled;
+					existing = std::move(created);
 					exists = true;
 					break;
 				}
 				if (!exists) g_lights.push_back(std::move(created));
 				++g_scanRevision;
-				++createdThisTick;
 			}
 			else Log("[LTM] queued create failed name='%s' kind='%s'", request.name.c_str(), request.kind.c_str());
 		}
@@ -5051,24 +5162,53 @@ namespace
 		for (Track& track : g_tracks)
 		{
 			const LightInfo* match = nullptr;
+			std::string status = "missing";
+			std::string note;
+			// Exact path first: two scene lights can share a name, so a name alone is not identity.
 			for (const LightInfo& light : g_lights)
 			{
 				if (light.id != track.id) continue;
 				if (!track.name.empty() && light.name != track.name) continue;
+				if (!track.path.empty() && !light.path.empty() && light.path != track.path) continue;
 				match = &light;
 				break;
 			}
 			if (!match && !track.name.empty())
 			{
+				std::vector<const LightInfo*> named;
 				for (const LightInfo& light : g_lights)
-					if (light.name == track.name && (track.path.empty() || light.path == track.path))
-					{ match = &light; break; }
+					if (light.name == track.name) named.push_back(&light);
+				std::vector<const LightInfo*> pathed;
+				for (const LightInfo* candidate : named)
+					if (!track.path.empty() && candidate->path == track.path) pathed.push_back(candidate);
+				if (pathed.size() == 1) match = pathed.front();
+				else if (named.size() == 1) match = named.front();
+				else if (named.empty())
+				{
+					const bool pendingCreate = std::any_of(g_createQueue.begin(), g_createQueue.end(),
+						[&](const CreateRequest& request) { return request.name == track.name; });
+					const bool budgetFull = static_cast<int>(g_createdIds.size() + g_createQueue.size()) >=
+						g_lightLimit.load(std::memory_order_relaxed);
+					if (pendingCreate)
+					{
+						status = "pending";
+						note = "等待创建该灯";
+					}
+					else if (budgetFull)
+					{
+						status = "budget";
+						note = "灯位已满，无法创建";
+					}
+					else note = "当前场景没有该灯";
+				}
+				else
+				{
+					status = "ambiguous";
+					note = "场景中有 " + std::to_string(named.size()) + " 盏同名灯，未自动绑定";
+				}
 			}
-			if (!match && !track.name.empty())
-			{
-				for (const LightInfo& light : g_lights)
-					if (light.name == track.name) { match = &light; break; }
-			}
+			track.bindStatus = match ? "ok" : status;
+			track.bindNote = match ? std::string() : note;
 
 			const bool sameBinding = match && track.component == match->component &&
 				track.transform == match->transform && track.resolved;
@@ -5088,8 +5228,9 @@ namespace
 				if (lastMissingRevision != g_trackRevision)
 				{
 					lastMissingRevision = g_trackRevision;
-					Log("[LTM] track unresolved name='%s' id=%d lights=%zu",
-						track.name.c_str(), track.id, g_lights.size());
+					Log("[LTM] track %s name='%s' path='%s' id=%d lights=%zu note='%s'",
+						track.bindStatus.c_str(), track.name.c_str(), track.path.c_str(), track.id,
+						g_lights.size(), track.bindNote.c_str());
 				}
 				continue;
 			}
@@ -5255,7 +5396,7 @@ namespace
 
 	bool SampleTrack(const Track& track, double time, Pose& pose)
 	{
-		if (track.keys.empty()) return false;
+		if (track.keys.empty() || !std::isfinite(time)) return false;
 		const auto& keys = track.keys;
 		const auto fillColor = [&pose](const Key& key) {
 			if (key.intensity < 0.0f) { pose.hasColor = false; return; }
@@ -5273,7 +5414,10 @@ namespace
 			fillColor(keys.front());
 			return true;
 		}
-		if (time >= keys.back().time)
+		// Decimal round-trips can put a preview a few ULPs before its cue.
+		constexpr double cueTolerance = 1e-12;
+		const double cueTime = time + cueTolerance;
+		if (cueTime >= keys.back().time)
 		{
 			pose.position = keys.back().position;
 			pose.rotation = EulerToQuat(keys.back().rotation);
@@ -5283,12 +5427,12 @@ namespace
 			fillColor(keys.back());
 			return true;
 		}
-		size_t index = 0;
-		while (index + 1 < keys.size() && keys[index + 1].time <= time) ++index;
-		const Key& a = keys[index];
-		const Key& b = keys[index + 1];
+		const auto next = std::upper_bound(keys.begin() + 1, keys.end(), cueTime,
+			[](double sampleTime, const Key& key) { return sampleTime < key.time; });
+		const Key& a = *(next - 1);
+		const Key& b = *next;
 		const double span = b.time - a.time;
-		const float alpha = span > 1e-9 ? static_cast<float>((time - a.time) / span) : 0.0f;
+		const float alpha = span > 1e-9 ? static_cast<float>(std::clamp((time - a.time) / span, 0.0, 1.0)) : 0.0f;
 		pose.position = Vec3{
 			a.position.x + (b.position.x - a.position.x) * alpha,
 			a.position.y + (b.position.y - a.position.y) * alpha,
@@ -5325,7 +5469,7 @@ namespace
 	{
 		if (g_transport.available && g_transport.playing) return g_transport.time;
 		if (g_previewValid) return g_previewTime;
-		if (g_transport.available) return g_transport.time;
+		if (g_hasTransportSample) return g_transport.time;
 		return 0.0;
 	}
 
@@ -5487,7 +5631,7 @@ namespace
 		const double rawTime = CurrentApplyTimeLocked();
 		double time = rawTime + g_beamBeatOffset.load(std::memory_order_relaxed);
 		const ULONGLONG nowTick = GetTickCount64();
-		if (g_transport.available && g_transport.playing)
+		if (g_transport.available && g_transport.playing && !g_transport.nativeClock)
 		{
 			// GakuMotion 时间轴通常 30Hz 才更新一次；用墙钟外推，避免光柱每两帧才动一次的“顿挫”。
 			if (rawTime != g_beamSmoothRaw)
@@ -5503,9 +5647,11 @@ namespace
 			}
 			time = g_beamSmoothTime + g_beamBeatOffset.load(std::memory_order_relaxed);
 		}
-		else if (!g_previewValid)
+		else
 		{
-			time = static_cast<double>(nowTick) * 0.001; // 无时间轴（摄影棚）用真实时间平滑摆动
+			g_beamSmoothRaw = -1.0;
+			if (!g_previewValid && !g_hasTransportSample)
+				time = static_cast<double>(nowTick) * 0.001; // 无时间轴时保持摄影棚呼吸效果
 		}
 		const double beatPhase = beat > 0.0 ? std::fmod(std::max(0.0, time), beat) / beat : 0.0;
 		// 平滑呼吸脉冲（正弦），避免每拍硬切换造成的“一卡一卡”。
@@ -5780,6 +5926,82 @@ namespace
 	}
 
 	// -------------------------------------------------------------- transport
+	// GakuMotion knows each loaded actor's character code and display name; reuse that
+	// mapping instead of inventing names from slot order. Entries look like
+	// {"token":101,"label":"… (hski) · 1","character":"hski","displayName":"花海咲季",…}.
+	void UpdateMotionActorNames(const std::string& response)
+	{
+		std::unordered_map<std::string, std::string> found;
+		size_t cursor = 0;
+		while ((cursor = response.find("\"character\":\"", cursor)) != std::string::npos)
+		{
+			const size_t codeBegin = cursor + 13;
+			const size_t codeEnd = response.find('"', codeBegin);
+			if (codeEnd == std::string::npos || codeEnd <= codeBegin || codeEnd - codeBegin > 12) { cursor = codeBegin; continue; }
+			const size_t nameAt = response.find("\"displayName\":\"", codeEnd);
+			if (nameAt != std::string::npos && nameAt - codeEnd < 256)
+			{
+				const size_t valueBegin = nameAt + 15;
+				const size_t valueEnd = response.find('"', valueBegin);
+				if (valueEnd != std::string::npos && valueEnd > valueBegin && valueEnd - valueBegin <= 64)
+					found[response.substr(codeBegin, codeEnd - codeBegin)] = response.substr(valueBegin, valueEnd - valueBegin);
+			}
+			cursor = codeEnd;
+		}
+		// formation slots also carry the actor's Unity InstanceID, which is how LTM can
+		// match its own CampusActorController to the right idol without guessing order.
+		std::unordered_map<int, std::string> byInstance;
+		cursor = 0;
+		while ((cursor = response.find("\"actorInstanceId\":", cursor)) != std::string::npos)
+		{
+			const size_t numberBegin = cursor + 18;
+			char* end = nullptr;
+			const long long value = std::strtoll(response.c_str() + numberBegin, &end, 10);
+			if (!end || end == response.c_str() + numberBegin) { cursor = numberBegin; continue; }
+			const size_t codeAt = response.find("\"character\":\"", static_cast<size_t>(end - response.c_str()));
+			if (codeAt != std::string::npos && codeAt - static_cast<size_t>(end - response.c_str()) < 120)
+			{
+				const size_t codeBegin = codeAt + 13;
+				const size_t codeEnd = response.find('"', codeBegin);
+				if (codeEnd != std::string::npos && codeEnd > codeBegin && codeEnd - codeBegin <= 12 && value != 0)
+					byInstance[static_cast<int>(value)] = response.substr(codeBegin, codeEnd - codeBegin);
+			}
+			cursor = static_cast<size_t>(end - response.c_str());
+		}
+		if (found.empty() && byInstance.empty()) return;
+		std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+		if (!found.empty()) g_actorNameByCode = std::move(found);
+		if (!byInstance.empty()) g_actorCharacterByInstance = std::move(byInstance);
+	}
+
+	bool QueryMotionState(Transport& out);
+
+	// Character names come from GakuMotion's actor list, which is only fetched on demand.
+	// Ask at most every 2 s, and only while some recognised actor still lacks a name.
+	void RefreshActorNamesFromMotion()
+	{
+		static ULONGLONG last = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now - last < 2000) return;
+		bool need = false;
+		{
+			std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+			for (const ActorTrack& track : g_actors)
+			{
+				if (track.character.empty() || !g_actorNameByCode.count(track.character))
+				{
+					need = true;
+					break;
+				}
+			}
+		}
+		if (!need) return;
+		last = now;
+		Transport unused;
+		// Fills g_actorNameByCode through UpdateMotionActorNames; the transport copy is ignored.
+		QueryMotionState(unused);
+	}
+
 	bool QueryMotionState(Transport& out)
 	{
 		const auto now = std::chrono::steady_clock::now();
@@ -5826,6 +6048,7 @@ namespace
 			{
 				const std::string response(buffer.data());
 				g_lastMotionServiceRefresh = now;
+				UpdateMotionActorNames(response);
 				const size_t position = response.find("\"player\"");
 				if (position == std::string::npos) return false;
 				const size_t brace = response.find('{', position);
@@ -5837,7 +6060,8 @@ namespace
 				const Json* time = player.Get("time");
 				const Json* duration = player.Get("duration");
 				const Json* speed = player.Get("speed");
-				if (!state || !time) return false;
+				if (!state || state->kind != Json::String || !time || time->kind != Json::Number ||
+					!std::isfinite(time->number)) return false;
 				out.available = true;
 				out.state = state->Str("unknown");
 				out.playing = out.state == "playing";
@@ -5858,19 +6082,77 @@ namespace
 		return false;
 	}
 
+	void AcceptTransportSampleLocked(const Transport& fresh)
+	{
+		// Manual preview survives repeated polling of the same paused position.
+		// Playback, seeks and transport state changes reclaim the timeline.
+		if (!g_hasTransportSample || fresh.playing || fresh.time != g_transport.time ||
+			fresh.state != g_transport.state || fresh.duration != g_transport.duration)
+			g_previewValid = false;
+		g_transport = fresh;
+		g_hasTransportSample = true;
+	}
+
+	bool DecodeMotionClock(const GakuMotionClockSnapshotV1& snapshot, Transport& transport)
+	{
+		// PlaybackState ordering in GakuMotion v0.2.0-rc.1.
+		static constexpr const char* states[] = { "stopped", "playing", "paused", "preview" };
+		if (snapshot.abiVersion != GAKU_MOTION_CLOCK_VERSION || snapshot.structSize != sizeof(snapshot) ||
+			snapshot.playbackState >= 4 || !std::isfinite(snapshot.currentTimeSeconds) ||
+			!std::isfinite(snapshot.timelineDurationSeconds) || !std::isfinite(snapshot.playbackSpeed)) return false;
+		transport.available = true;
+		transport.nativeClock = true;
+		transport.state = states[snapshot.playbackState];
+		transport.playing = snapshot.playbackState == 1;
+		transport.time = snapshot.currentTimeSeconds;
+		transport.duration = snapshot.timelineDurationSeconds;
+		transport.speed = snapshot.playbackSpeed;
+		return true;
+	}
+
+	bool QueryNativeMotionClock(Transport& transport, std::chrono::steady_clock::time_point now)
+	{
+		static GakuMotionClockServiceV1 clock{};
+		static std::chrono::steady_clock::time_point retryAt{};
+		if (!clock.getSnapshot && g_host && g_host->queryService && now >= retryAt)
+		{
+			retryAt = now + std::chrono::seconds(2);
+			GakuMotionClockServiceV1 candidate{};
+			if (g_host->queryService(g_host->hostContext, GAKU_SERVICE_MOTION_CLOCK,
+				GAKU_MOTION_CLOCK_VERSION, sizeof(candidate), &candidate) == GAKU_OK &&
+				candidate.abiVersion == GAKU_MOTION_CLOCK_VERSION && candidate.structSize >= sizeof(candidate))
+				clock = candidate;
+		}
+		if (!clock.getSnapshot) return false;
+		GakuMotionClockSnapshotV1 snapshot{};
+		if (clock.getSnapshot(clock.context, &snapshot) == GAKU_OK && DecodeMotionClock(snapshot, transport)) return true;
+		clock = {};
+		retryAt = now + std::chrono::seconds(2);
+		return false;
+	}
+
 	void PollTransport()
 	{
 		const auto now = std::chrono::steady_clock::now();
-		if (now - g_lastTransportPoll < std::chrono::milliseconds(400)) return;
+		Transport native;
+		if (QueryNativeMotionClock(native, now))
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			AcceptTransportSampleLocked(native);
+			return;
+		}
+		// A failed native read must try the fallback immediately, even after a recent Web poll.
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			if (!g_transport.nativeClock && now - g_lastTransportPoll < std::chrono::milliseconds(400)) return;
+		}
 		g_lastTransportPoll = now;
 		Transport fresh;
 		const bool ok = QueryMotionState(fresh);
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (ok)
 		{
-			g_transport = fresh;
-			if (!g_previewValid) { g_previewTime = fresh.time; g_previewValid = true; }
-			if (fresh.playing) g_previewTime = fresh.time;
+			AcceptTransportSampleLocked(fresh);
 		}
 		else
 		{
@@ -5914,6 +6196,8 @@ namespace
 			out += ",\"path\":\"" + JsonEscape(track.path) + "\"";
 			out += ",\"resolved\":";
 			out += track.resolved ? "true" : "false";
+			out += ",\"bind\":\"" + JsonEscape(track.bindStatus) + "\"";
+			out += ",\"bindNote\":\"" + JsonEscape(track.bindNote) + "\"";
 			out += ",\"enabled\":";
 			out += track.enabled ? "true" : "false";
 			out += ",\"color\":[" + JsonNumber(track.color.r) + "," + JsonNumber(track.color.g) + "," + JsonNumber(track.color.b) + "]";
@@ -5925,7 +6209,7 @@ namespace
 			{
 				const Key& key = track.keys[keyIndex];
 				if (keyIndex) out += ',';
-				out += "{\"t\":" + JsonNumber(key.time, 9);
+				out += "{\"t\":" + JsonNumber(key.time, 17);
 				out += ",\"en\":";
 				out += key.enabled ? "true" : "false";
 				if (key.hasPosition)
@@ -5950,12 +6234,16 @@ namespace
 		return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
 	}
 
-	bool TracksFromJson(const Json& root, std::vector<Track>& tracks, bool& follow)
+	bool TracksFromJson(const Json& root, std::vector<Track>& tracks, bool& follow, std::string* limitError = nullptr)
 	{
 		if (root.kind != Json::Object) return false;
-		if (const Json* value = root.Get("follow")) follow = value->AsBool(false);
 		const Json* list = root.Get("tracks");
 		if (!list || list->kind != Json::Array) return false;
+		if (list->array.size() > 64)
+		{
+			if (limitError) *limitError = "灯光轨道超过 64 条";
+			return false;
+		}
 		std::vector<Track> parsed;
 		parsed.reserve(list->array.size());
 		for (const Json& item : list->array)
@@ -5977,6 +6265,11 @@ namespace
 			{
 				if (keys->kind == Json::Array)
 				{
+					if (keys->array.size() > 4096)
+					{
+						if (limitError) *limitError = "灯光轨道超过 4096 个关键帧" + (track.name.empty() ? std::string() : "（" + track.name + "）");
+						return false;
+					}
 					for (const Json& keyValue : keys->array)
 					{
 						if (keyValue.kind != Json::Object) continue;
@@ -5999,16 +6292,40 @@ namespace
 					}
 				}
 			}
-			std::sort(track.keys.begin(), track.keys.end(), [](const Key& a, const Key& b) { return a.time < b.time; });
-			if (track.keys.size() > 4096) track.keys.resize(4096);
+			// Keep the final entry in file order for each exact timestamp.
+			std::stable_sort(track.keys.begin(), track.keys.end(), [](const Key& a, const Key& b) { return a.time < b.time; });
+			const auto firstDuplicate = std::unique(track.keys.rbegin(), track.keys.rend(),
+				[](const Key& a, const Key& b) { return a.time == b.time; });
+			track.keys.erase(track.keys.begin(), firstDuplicate.base());
+
 			track.intensity = std::max(0.0f, std::min(100.0f, track.intensity));
 			track.range = std::max(0.1f, std::min(200.0f, track.range));
 			track.angle = std::max(1.0f, std::min(179.0f, track.angle));
 			parsed.push_back(std::move(track));
-			if (parsed.size() >= 64) break;
 		}
+		if (const Json* value = root.Get("follow")) follow = value->AsBool(false);
 		tracks = std::move(parsed);
 		return true;
+	}
+
+	constexpr size_t kPresetFileLimit = 4u * 1024u * 1024u;
+
+	bool WritePresetFile(const std::wstring& path, const std::string& payload)
+	{
+		static std::atomic<unsigned long> serial{0};
+		const std::wstring temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+			std::to_wstring(serial.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
+		const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) return false;
+		const DWORD length = static_cast<DWORD>(payload.size());
+		DWORD written = 0;
+		const bool saved = WriteFile(file, payload.data(), length, &written, nullptr) && written == length && FlushFileBuffers(file);
+		const bool closed = CloseHandle(file) != 0;
+		if (saved && closed && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			return true;
+		DeleteFileW(temporary.c_str());
+		return false;
 	}
 
 	std::wstring PresetPath(const std::string& name)
@@ -6104,7 +6421,11 @@ namespace
 		out += ",\"time\":" + JsonNumber(time, 9);
 		out += ",\"duration\":" + JsonNumber(duration, 9);
 		out += ",\"speed\":" + JsonNumber(g_transport.speed, 6);
-		out += ",\"previewTime\":" + JsonNumber(g_previewValid ? g_previewTime : time, 9);
+		out += ",\"previewTime\":" + JsonNumber(CurrentApplyTimeLocked(), 9);
+		const char* source = !g_follow ? "off" :
+			(g_previewValid && !playing) ? "preview" :
+			g_transport.available ? "gakumotion" : g_hasTransportSample ? "held" : "waiting";
+		out += ",\"clockSource\":\"" + std::string(source) + "\"";
 		out += ",\"scanRevision\":" + std::to_string(g_scanRevision);
 		out += ",\"trackRevision\":" + std::to_string(g_trackRevision);
 		out += ",\"renderFrameActive\":";
@@ -6194,7 +6515,7 @@ namespace
 	void LogBreadcrumb(const std::string& method)
 	{
 		// Polls alternate in an open panel. Filtering by name avoids opening the log on each poll.
-		if (method == "lighting.state" || method == "lighting.lights" || method == "lighting.tracks.get") return;
+		if (method == "lighting.state" || method == "lighting.lights" || method == "lighting.tracks.get" || method == "lighting.actorRigState") return;
 		Log("[LTM] panel method: %s", method.c_str());
 	}
 
@@ -6226,6 +6547,30 @@ namespace
 		{
 			result = StateJson();
 		}
+		else if (method == "lighting.actorRigState")
+		{
+			std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+			result = R"({"available":true,"actors":[)";
+			for (size_t index = 0; index < std::min(g_actorIdSnapshot.size(), static_cast<size_t>(kMaxActorRigs)); ++index)
+			{
+				if (index) result += ',';
+				const int id = g_actorIdSnapshot[index];
+				const auto it = g_actorRigSettings.find(id);
+				const auto settings = it == g_actorRigSettings.end() ? ActorRigSettings{} : it->second;
+				const std::string character = index < g_actorCharacterSnapshot.size() ? g_actorCharacterSnapshot[index] : std::string();
+				const auto name = g_actorNameByCode.find(character);
+				result += R"({"id":)" + std::to_string(id) + R"(,"character":")" + JsonEscape(character) +
+					R"(","name":")" + JsonEscape(name == g_actorNameByCode.end() ? std::string() : name->second) + R"(","rig":[)";
+				for (int role = 0; role < kActorRigLightsPerActor; ++role)
+				{
+					if (role) result += ',';
+					result += std::string(R"({"role":")") + (role == 0 ? "key" : "rim") + R"(","enabled":)" +
+						(settings.enabled[role] ? "true" : "false") + R"(,"intensity":)" + JsonNumber(settings.intensity[role], 4) + '}';
+				}
+				result += "]}";
+			}
+			result += "]}";
+		}
 		else if (method == "lighting.lights")
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
@@ -6251,9 +6596,10 @@ namespace
 			{
 				std::vector<Track> tracks;
 				bool follow = false;
-				if (!TracksFromJson(*params, tracks, follow))
+				if (!TracksFromJson(*params, tracks, follow, &errorMessage))
 				{
-					ok = false; errorCode = "invalid_params"; errorMessage = "灯光轨道数据格式错误";
+					ok = false; errorCode = "invalid_params";
+					if (errorMessage.empty()) errorMessage = "灯光轨道数据格式错误";
 				}
 				else
 				{
@@ -6302,14 +6648,14 @@ namespace
 				}
 				request.rotation = EulerToQuat(Vec3{ 55.0f, 0.0f, 0.0f });
 				std::lock_guard<std::mutex> lock(g_mutex);
-				// Reset 之后旧自建灯只被禁用、不销毁：数量仍占 12，但可以复用。
-				// 面板线程：只读缓存状态，不调用任何 Unity API（IsAlive 属于 Unity 调用）。
-				const bool reusable = std::any_of(g_lights.begin(), g_lights.end(), [](const LightInfo& light) {
-					return light.component != nullptr && !light.enabled;
-				});
-				if (static_cast<int>(g_createdIds.size() + g_createQueue.size()) >= g_lightLimit.load(std::memory_order_relaxed) && !reusable)
+				// The panel thread can only inspect cached lights. Queue processing checks Unity liveness.
+				const int limit = g_lightLimit.load(std::memory_order_relaxed);
+				const int unusedSlots = std::max(0, limit - static_cast<int>(g_createdIds.size()));
+				const auto reusableSlots = std::count_if(g_lights.begin(), g_lights.end(), IsUnreservedLightLocked);
+				if (g_createQueue.size() >= static_cast<size_t>(unusedSlots + reusableSlots))
 				{
-					ok = false; errorCode = "limit"; errorMessage = "最多同时存在 12 盏自建灯";
+					ok = false; errorCode = "limit";
+					errorMessage = "当前灯位上限为 " + std::to_string(limit) + "，没有可用灯位";
 				}
 				else
 				{
@@ -6512,13 +6858,47 @@ namespace
 			if (enabled && !g_mmdExperimental)
 			{
 				Log("[LTM] mmd materials: experimental disabled");
-				result = "{\"ok\":false,\"error\":\"experimental\"}";
+				ok = false;
+				errorCode = "experimental";
+				errorMessage = "实验性 MMD 材质替换未启用";
 			}
 			else
 			{
 				g_mmdMaterialsRequested.store(enabled, std::memory_order_relaxed);
 				Log("[LTM] mmd materials requested=%d", enabled ? 1 : 0);
 				result = "{\"ok\":true}";
+			}
+		}
+		else if (method == "lighting.actorRigControl")
+		{
+			const auto* id = params ? params->Get("actorId") : nullptr;
+			const auto* roleValue = params ? params->Get("role") : nullptr;
+			const auto* enabled = params ? params->Get("enabled") : nullptr;
+			const auto* intensity = params ? params->Get("intensity") : nullptr;
+			const std::string roleName = roleValue ? roleValue->Str() : "";
+			const int role = roleName == "key" ? 0 : roleName == "rim" ? 1 : -1;
+			const double actorId = id ? id->Num() : 0;
+			if (!(actorId >= 1 && actorId <= INT_MAX) || std::floor(actorId) != actorId || role < 0 ||
+				(!enabled && !intensity) || (enabled && enabled->kind != Json::Boolean) ||
+				(intensity && (intensity->kind != Json::Number || !(intensity->number >= 0 && intensity->number <= 20))))
+			{
+				ok = false; errorCode = "invalid_params"; errorMessage = "角色、灯位或强度无效（强度范围 0–20）";
+			}
+			else
+			{
+				std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+				const auto end = g_actorIdSnapshot.begin() + std::min(g_actorIdSnapshot.size(), static_cast<size_t>(kMaxActorRigs));
+				const int key = static_cast<int>(actorId);
+				if (std::find(g_actorIdSnapshot.begin(), end, key) == end)
+				{
+					ok = false; errorCode = "actor_missing"; errorMessage = "当前场景未识别该角色";
+				}
+				else
+				{
+					auto& settings = g_actorRigSettings[key];
+					if (enabled) settings.enabled[role] = enabled->boolean;
+					if (intensity) settings.intensity[role] = static_cast<float>(intensity->number);
+				}
 			}
 		}
 		else if (method == "lighting.actorMulti")
@@ -6596,20 +6976,25 @@ namespace
 					std::lock_guard<std::mutex> lock(g_mutex);
 					payload = TracksToJsonLocked();
 				}
-				std::error_code error;
-				std::filesystem::create_directories(g_presetDir, error);
-				FILE* file = _wfopen(path.c_str(), L"wb");
-				if (!file) { ok = false; errorCode = "io_error"; errorMessage = "无法写入预设文件"; }
+				if (payload.size() > kPresetFileLimit)
+				{
+					ok = false; errorCode = "limit"; errorMessage = "预设超过 4 MiB";
+				}
 				else
 				{
-					fwrite(payload.data(), 1, payload.size(), file);
-					fclose(file);
-					result = "{\"ok\":true,\"name\":\"" + JsonEscape(name) + "\"}";
+					std::error_code error;
+					std::filesystem::create_directories(g_presetDir, error);
+					if (error || !WritePresetFile(path, payload))
+					{
+						ok = false; errorCode = "io_error"; errorMessage = "无法写入预设文件";
+					}
+					else result = "{\"ok\":true,\"name\":\"" + JsonEscape(name) + "\"}";
 				}
 			}
 		}
 		else if (method == "lighting.preset.load")
 		{
+			const auto sceneAtRequest = g_lastSceneChangeTick.load(std::memory_order_relaxed);
 			const std::string name = params && params->Get("name") ? params->Get("name")->Str() : std::string();
 			const std::wstring path = PresetPath(name);
 			std::string payload;
@@ -6620,8 +7005,17 @@ namespace
 				{
 					char buffer[4096];
 					size_t read = 0;
-					while ((read = fread(buffer, 1, sizeof(buffer), file)) > 0 && payload.size() < 4u * 1024u * 1024u)
+					while ((read = fread(buffer, 1, sizeof(buffer), file)) > 0)
+					{
+						if (read > kPresetFileLimit - payload.size())
+						{
+							payload.clear();
+							errorMessage = "预设超过 4 MiB";
+							break;
+						}
 						payload.append(buffer, read);
+					}
+					if (ferror(file)) payload.clear();
 					fclose(file);
 				}
 			}
@@ -6629,10 +7023,30 @@ namespace
 			std::vector<Track> tracks;
 			bool follow = false;
 			std::vector<CreateRequest> rig;
-			const bool parsedOk = !payload.empty() && ParseJson(payload, parsed) && TracksFromJson(parsed, tracks, follow);
+			bool parsedOk = !payload.empty() && ParseJson(payload, parsed) && TracksFromJson(parsed, tracks, follow, &errorMessage);
 			float presetGain = -1.0f;
-			bool presetDisableScene = false;
-			if (parsedOk && parsed.kind == Json::Object)
+			int presetSceneOverride = -1;
+			const Json* presetRig = parsedOk ? parsed.Get("rig") : nullptr;
+			if (presetRig)
+			{
+				std::set<std::string> names;
+				parsedOk = presetRig->kind == Json::Array && std::all_of(presetRig->array.begin(), presetRig->array.end(),
+					[&](const Json& item) {
+						const Json* name = item.Get("name");
+						return name && !name->Str().empty() && names.insert(name->Str()).second;
+					});
+			}
+			std::lock_guard<std::mutex> lock(g_mutex);
+			const int lightLimit = g_lightLimit.load(std::memory_order_relaxed);
+			if (parsedOk && presetRig && presetRig->array.size() > static_cast<size_t>(lightLimit))
+			{
+				parsedOk = false;
+				errorMessage = "预设需要 " + std::to_string(presetRig->array.size()) +
+					" 个灯位，当前上限为 " + std::to_string(lightLimit);
+			}
+			const bool sceneChanging = parsedOk && (ActorSuspendedBySceneChange() ||
+				sceneAtRequest != g_lastSceneChangeTick.load(std::memory_order_relaxed));
+			if (parsedOk && !sceneChanging)
 			{
 				if (const Json* actorJson = parsed.Get("actorLighting"); actorJson && actorJson->kind == Json::Object)
 				{
@@ -6675,7 +7089,7 @@ namespace
 				if (const Json* beatOffsetJson = parsed.Get("beatOffset"))
 					g_beamBeatOffset.store(static_cast<float>(beatOffsetJson->Num(0.0)), std::memory_order_relaxed);
 				if (const Json* sceneJson = parsed.Get("disableSceneLights"))
-					presetDisableScene = sceneJson->AsBool(false);
+					presetSceneOverride = sceneJson->AsBool(false) ? 1 : 0;
 				if (const Json* distanceJson = parsed.Get("rigDistance"))
 					g_rigDistance.store(std::clamp(static_cast<float>(distanceJson->Num(6.0)), 1.0f, 60.0f), std::memory_order_relaxed);
 				if (const Json* rigJson = parsed.Get("rig"); rigJson && rigJson->kind == Json::Array)
@@ -6713,34 +7127,38 @@ namespace
 			}
 			if (!parsedOk)
 			{
-				ok = false; errorCode = "not_found"; errorMessage = "预设不存在或已损坏";
+				ok = false;
+				errorCode = errorMessage.empty() ? "not_found" : "limit";
+				if (errorMessage.empty()) errorMessage = "预设不存在或已损坏";
+			}
+			else if (sceneChanging)
+			{
+				ok = false; errorCode = "scene_changing"; errorMessage = "场景切换中，请稍后重新载入预设";
 			}
 			else
 			{
-				std::lock_guard<std::mutex> lock(g_mutex);
-				if (!rig.empty())
+				if (presetRig)
 				{
 					// 切换预设：不销毁旧灯（销毁会崩），按名称复用；多余的自建灯只关掉。
 					g_createQueue.clear();
 					g_deleteQueue.clear();
 					g_disableQueue.clear(); // 旧的禁用请求不能误伤本次预设复用的灯
-					std::vector<std::string> keepNames;
-					for (const CreateRequest& request : rig) keepNames.push_back(request.name);
+					const size_t queued = rig.size();
+					std::set<std::string> keepNames;
+					for (size_t index = 0; index < queued; ++index) keepNames.insert(rig[index].name);
 					for (int id : g_createdIds)
 					{
 						bool keep = false;
 						for (const LightInfo& light : g_lights)
-							if (light.id == id) { keep = std::find(keepNames.begin(), keepNames.end(), light.name) != keepNames.end(); break; }
+							if (light.id == id) { keep = keepNames.count(light.name) != 0; break; }
 						if (!keep) g_disableQueue.push_back(id);
 					}
-					const size_t queued = std::min<size_t>(rig.size(), static_cast<size_t>(g_lightLimit.load(std::memory_order_relaxed)));
 					for (size_t index = 0; index < queued; ++index)
 						g_createQueue.push_back(std::move(rig[index]));
-					if (rig.size() > queued) Log("[LTM] preset rig truncated requested=%zu limit=%d", rig.size(), g_lightLimit.load(std::memory_order_relaxed));
 					Log("[LTM] preset rig queued=%zu oldCreated=%zu reuse=1", queued, g_createdIds.size());
 				}
 				if (presetGain > 0.0f) g_gain.store(presetGain, std::memory_order_relaxed);
-				if (presetDisableScene) g_sceneOverrideRequest.store(1, std::memory_order_relaxed);
+				if (presetSceneOverride >= 0) g_sceneOverrideRequest.store(presetSceneOverride, std::memory_order_relaxed);
 				const bool previousFollow = g_follow;
 				for (Track& old : g_tracks) g_retiredTracks.push_back(std::move(old));
 				g_tracks.clear();
@@ -6827,6 +7245,9 @@ namespace
 	void RenderFrame(void*, int)
 	{
 		if (!g_api.ready) return;
+		// The active scene can change between Tick and the render callback.
+		// Leave cleanup and rebinding to Tick before touching cached objects.
+		if (!g_hasActiveSceneHandle || ActiveSceneHandle() != g_lastActiveSceneHandle) return;
 		g_renderFrameCount.fetch_add(1, std::memory_order_relaxed);
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
@@ -6835,7 +7256,6 @@ namespace
 		}
 		MaintainActorLighting();
 		ApplyActorLightingWrites();
-		MaintainMmdMaterials();
 		MaintainActorMulti();
 		MainThreadBeamUpdate();
 	}
@@ -7025,15 +7445,24 @@ namespace
 	bool IsCreatedLight(int id) { return g_createdIds.find(id) != g_createdIds.end(); }
 
 	// 关闭/恢复场景自带的灯（只改 enabled，不动动画数据）。
-	int SetSceneLightsEnabledLocked(bool enabled)
+	int SetSceneLightsEnabledLocked(bool enabled, bool trackedOnly)
 	{
 		int changed = 0;
 		for (LightInfo& light : g_lights)
 		{
 			if (!light.component || !light.transform || IsCreatedLight(light.id)) continue;
-			if (!IsAlive(light.component)) continue;
 			// 方向光通常是游戏的主光（URP 主光），关掉会让部分后处理/渲染空指针崩溃。
 			if (light.type == 1) continue;
+			// Restore and enforce only lights disabled by this override.
+			if ((enabled || trackedOnly) && !g_sceneDimmed.count(light.id)) continue;
+			if (!IsAlive(light.component)) continue;
+			if (!enabled)
+			{
+				bool liveEnabled = light.enabled;
+				if (!TryReadBool(g_api.methods.behaviourGetEnabled, light.component, liveEnabled) && trackedOnly) continue;
+				light.enabled = liveEnabled;
+				if (!liveEnabled) continue;
+			}
 			bool value = enabled;
 			void* args[]{ &value };
 			if (InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args))
@@ -7050,21 +7479,14 @@ namespace
 	// 游戏演出可能每帧重开灯；低频补一次，避免被打回。
 	void EnforceSceneOverride()
 	{
-		if (!g_sceneOverride.load(std::memory_order_relaxed) || g_sceneDimmed.empty()) return;
+		if (!g_sceneOverride.load(std::memory_order_relaxed)) return;
 		static ULONGLONG last = 0;
-		if (GetTickCount64() - last < 1500) return;
-		last = GetTickCount64();
+		const auto now = GetTickCount64();
+		if (now - last < 1500) return;
+		last = now;
 		std::lock_guard<std::mutex> lock(g_mutex);
-		for (LightInfo& light : g_lights)
-		{
-			if (!light.enabled || IsCreatedLight(light.id)) continue;
-			if (g_sceneDimmed.find(light.id) == g_sceneDimmed.end()) continue;
-			if (!light.component || !IsAlive(light.component)) continue;
-			bool value = false;
-			void* args[]{ &value };
-			InvokeOk(light.component, g_api.methods.behaviourSetEnabled, args);
-			light.enabled = false;
-		}
+		if (!g_sceneDimmed.empty() && g_sceneOverride.load(std::memory_order_relaxed))
+			SetSceneLightsEnabledLocked(false, true);
 	}
 
 	// 环境光（烘焙 GI 的补充亮度）：压低后实时灯更突出。
@@ -7128,6 +7550,18 @@ namespace
 		return GAKU_OK;
 	}
 
+	GakuStatus ToolTracksState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+	{
+		std::string body;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			body = TracksToJsonLocked();
+		}
+		// Keep the same {"ok":true,…} envelope as the other tools.
+		if (!body.empty() && body.front() == '{') body.insert(1, "\"ok\":true,");
+		return ToolWriteJson(body, capacity, out, required);
+	}
+
 	GakuStatus ToolState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string body = "{\"ok\":true,\"plugin\":\"gakultm\"";
@@ -7139,14 +7573,17 @@ namespace
 			body += ",\"created\":" + std::to_string(g_createdIds.size());
 			body += ",\"follow\":";
 			body += g_followFlag.load(std::memory_order_relaxed) ? "true" : "false";
+			body += ",\"motion\":{\"connected\":";
+			body += (g_transport.available || g_motionReady.load(std::memory_order_relaxed)) ? "true" : "false";
+			body += ",\"source\":\"";
+			body += g_transport.available ? (g_transport.nativeClock ? "native" : "web-panel") : "unavailable";
+			body += "\",\"available\":";
+			body += g_transport.available ? "true" : "false";
+			body += ",\"state\":\"" + JsonEscape(g_transport.state) + "\"";
+			body += ",\"time\":" + JsonNumber(g_transport.time, 4);
+			body += ",\"appliedTime\":" + JsonNumber(CurrentApplyTimeLocked(), 17);
+			body += ",\"duration\":" + JsonNumber(g_transport.duration, 4) + "}";
 		}
-		body += ",\"motion\":{\"connected\":";
-		body += g_motionReady ? "true" : "false";
-		body += ",\"available\":";
-		body += g_transport.available ? "true" : "false";
-		body += ",\"state\":\"" + JsonEscape(g_transport.state) + "\"";
-		body += ",\"time\":" + JsonNumber(g_transport.time, 4);
-		body += ",\"duration\":" + JsonNumber(g_transport.duration, 4) + "}";
 		body += ",\"gain\":" + JsonNumber(g_gain.load(std::memory_order_relaxed));
 		body += ",\"sceneOverride\":";
 		body += g_sceneOverride.load(std::memory_order_relaxed) ? "true" : "false";
@@ -7160,6 +7597,18 @@ namespace
 		body += ",\"beamAlpha\":" + JsonNumber(g_beamAlphaScale.load(std::memory_order_relaxed), 3);
 		body += ",\"beamBpm\":" + JsonNumber(g_beamBpm.load(std::memory_order_relaxed), 5);
 		body += ",\"beamBeatOffset\":" + JsonNumber(g_beamBeatOffset.load(std::memory_order_relaxed), 3);
+		{
+			std::lock_guard<std::mutex> infoLock(g_actorInfoMutex);
+			body += ",\"actorFill\":{\"requested\":";
+			body += g_actorEnabledRequest.load(std::memory_order_relaxed) ? "true" : "false";
+			body += ",\"volumeReady\":";
+			body += g_actorInfoFound ? "true" : "false";
+			body += ",\"additive\":" + JsonNumber(g_actorAdditiveRequest.load(std::memory_order_relaxed), 3);
+			body += ",\"adaptive\":" + JsonNumber(g_actorAdaptiveFactor.load(std::memory_order_relaxed), 3);
+			body += ",\"nativeDiscoveryEnabled\":";
+			body += kNativeActorDiscoveryEnabled ? "true" : "false";
+			body += ",\"nativeParams\":" + std::to_string(g_actorNativeCount.load(std::memory_order_relaxed)) + "}";
+		}
 		body += ",\"actorMulti\":";
 		body += g_actorMultiEnabled.load(std::memory_order_relaxed) ? "true" : "false";
 		body += ",\"actorCount\":" + std::to_string(g_actorCount.load(std::memory_order_relaxed));
@@ -7178,6 +7627,109 @@ namespace
 			body += "]";
 		}
 		body += "}";
+		return ToolWriteJson(body, capacity, out, required);
+	}
+
+	GakuStatus ToolCreatedLightState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+	{
+		const int scene = g_api.ready && g_hasActiveSceneHandle && !ActorSuspendedBySceneChange()
+			? ActiveSceneHandle() : 0;
+		if (scene == 0 || scene != g_lastActiveSceneHandle)
+			return ToolWriteJson("{\"ok\":true,\"available\":false,\"lights\":[]}", capacity, out, required);
+
+		std::lock_guard<std::mutex> lock(g_mutex);
+		std::string body = "{\"ok\":true,\"available\":true,\"sampleTime\":" +
+			JsonNumber(CurrentApplyTimeLocked(), 17) + ",\"lights\":[";
+		bool first = true;
+		for (const LightInfo& light : g_lights)
+		{
+			if (!g_createdIds.count(light.id) || !light.component || !IsAlive(light.component)) continue;
+			bool enabled = false;
+			float intensity = 0.0f;
+			const bool enabledRead = TryReadBool(g_api.methods.behaviourGetEnabled, light.component, enabled);
+			const bool intensityRead = ReadFloat(g_api.methods.lightGetIntensity, light.component, intensity);
+			if (!first) body += ',';
+			first = false;
+			body += "{\"id\":" + std::to_string(light.id) + ",\"name\":\"" + JsonEscape(light.name) +
+				"\",\"enabled\":" + (enabledRead ? (enabled ? "true" : "false") : "null") +
+				",\"intensity\":" + (intensityRead ? JsonNumber(intensity, 6) : "null") + "}";
+		}
+		body += "]}";
+		return ToolWriteJson(body, capacity, out, required);
+	}
+
+	GakuStatus ToolActorRigState(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
+	{
+		const int scene = g_api.ready && g_hasActiveSceneHandle && !ActorSuspendedBySceneChange()
+			? ActiveSceneHandle() : 0;
+		if (scene == 0 || scene != g_lastActiveSceneHandle)
+			return ToolWriteJson("{\"ok\":true,\"available\":false,\"actors\":[]}", capacity, out, required);
+
+		const auto positionJson = [](const Vec3& position) {
+			return "[" + JsonNumber(position.x, 5) + "," + JsonNumber(position.y, 5) + "," + JsonNumber(position.z, 5) + "]";
+		};
+		std::lock_guard<std::mutex> lock(g_mutex);
+		std::unordered_map<std::string, std::string> names;
+		{
+			std::lock_guard<std::mutex> settingsLock(g_actorMultiMutex);
+			names = g_actorNameByCode;
+		}
+		std::string body = "{\"ok\":true,\"available\":true,\"poseUpdates\":{\"written\":" +
+			std::to_string(g_actorRigPoseStats.written) + ",\"skipped\":" + std::to_string(g_actorRigPoseStats.skipped) +
+			",\"failed\":" + std::to_string(g_actorRigPoseStats.failed) + "},\"actors\":[";
+		bool firstActor = true;
+		for (const ActorTrack& actor : g_actors)
+		{
+			if (!firstActor) body += ',';
+			firstActor = false;
+			body += "{\"id\":" + std::to_string(actor.id) + ",\"root\":";
+			body += actor.hasRootPosition ? positionJson(actor.rootPosition) : "null";
+			body += ",\"boundsCenter\":";
+			body += actor.lastBoundsTick != 0 ? positionJson(actor.boundsCenter) : "null";
+			const auto name = names.find(actor.character);
+			body += ",\"character\":\"" + JsonEscape(actor.character) + "\"";
+			body += ",\"name\":\"" + JsonEscape(name == names.end() ? std::string() : name->second) + "\"";
+			body += ",\"instanceId\":" + std::to_string(actor.rootGoId);
+			body += ",\"componentId\":" + std::to_string(actor.componentId);
+			body += R"(,"lights":[)";
+			bool firstLight = true;
+			for (int role = 0; role < kActorRigLightsPerActor; ++role)
+			{
+				std::string name;
+				LightInfo light;
+				if (!BuildActorRigLightName(actor.id, role, name) || !FindActorRigLightLocked(name, light) ||
+					!light.component || !light.transform || !IsAlive(light.component) || !IsAlive(light.transform)) continue;
+				Vec3 position;
+				bool enabled = false;
+				if (!ReadVec3(g_api.methods.transformGetPosition, light.transform, position) ||
+					!TryReadBool(g_api.methods.behaviourGetEnabled, light.component, enabled)) continue;
+				if (!firstLight) body += ',';
+				firstLight = false;
+				float intensity = 0.0f;
+				const bool intensityRead = ReadFloat(g_api.methods.lightGetIntensity, light.component, intensity);
+				float range = 0.0f, spotAngle = 0.0f;
+				int cullingMask = 0, renderingLayerMask = 0;
+				const bool rangeRead = ReadFloat(g_api.methods.lightGetRange, light.component, range);
+				const bool angleRead = ReadFloat(g_api.methods.lightGetSpotAngle, light.component, spotAngle);
+				const bool cullingRead = ReadInt(g_api.methods.lightGetCullingMask, light.component, cullingMask);
+				const bool layerRead = ReadInt(g_api.methods.lightGetRenderingLayerMask, light.component, renderingLayerMask);
+				Quat rotation;
+				const bool rotationRead = ReadQuat(g_api.methods.transformGetRotation, light.transform, rotation);
+				Vec3 aimPosition, aimTarget;
+				ComputeActorRigPose(actor, role, aimPosition, aimTarget);
+				body += "{\"id\":" + std::to_string(light.id) + ",\"role\":\"" + (role == 0 ? "key" : "rim") +
+					"\",\"forward\":" + (rotationRead ? positionJson(RotateVector(rotation, Vec3{ 0, 0, 1 })) : "null") +
+					",\"aimTarget\":" + (actor.lastBoundsTick != 0 ? positionJson(aimTarget) : "null") +
+					",\"position\":" + positionJson(position) + ",\"enabled\":" + (enabled ? "true" : "false") +
+					",\"intensity\":" + (intensityRead ? JsonNumber(intensity, 5) : "null") +
+					",\"range\":" + (rangeRead ? JsonNumber(range, 5) : "null") +
+					",\"spotAngle\":" + (angleRead ? JsonNumber(spotAngle, 5) : "null") +
+					",\"cullingMask\":" + (cullingRead ? std::to_string(static_cast<uint32_t>(cullingMask)) : "null") +
+					",\"renderingLayerMask\":" + (layerRead ? std::to_string(static_cast<uint32_t>(renderingLayerMask)) : "null") + "}";
+			}
+			body += "]}";
+		}
+		body += "]}";
 		return ToolWriteJson(body, capacity, out, required);
 	}
 
@@ -7223,7 +7775,7 @@ namespace
 		return ToolWriteJson("{\"ok\":true}", capacity, out, required);
 	}
 
-	GakuStatus ToolPresetLoad(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	GakuStatus ToolPresetRequest(const char* method, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
 	{
 		std::string name;
 		Json parsed;
@@ -7232,13 +7784,81 @@ namespace
 			if (const Json* value = parsed.Get("name")) name = value->Str();
 		}
 		if (name.empty()) return ToolWriteJson("{\"ok\":false,\"error\":\"name required\"}", capacity, out, required);
-		const std::string request = "{\"v\":1,\"id\":9001,\"type\":\"request\",\"method\":\"lighting.preset.load\",\"params\":{\"name\":\"" + JsonEscape(name) + "\"}}";
+		const std::string request = std::string("{\"v\":1,\"id\":9001,\"type\":\"request\",\"method\":\"") + method +
+			"\",\"params\":{\"name\":\"" + JsonEscape(name) + "\"}}";
 		std::vector<char> buffer(4096, 0);
 		uint32_t needed = 0;
 		const GakuStatus status = WebHandleMessage(nullptr, request.c_str(), static_cast<uint32_t>(buffer.size()), buffer.data(), &needed);
-		const std::string body = std::string("{\"ok\":") + (status == GAKU_OK ? "true" : "false") +
-			",\"name\":\"" + JsonEscape(name) + "\",\"status\":" + std::to_string(static_cast<int>(status)) + "}";
+		Json response;
+		const bool decoded = status == GAKU_OK && ParseJson(buffer.data(), response);
+		const Json* success = decoded ? response.Get("ok") : nullptr;
+		const bool loaded = success && success->AsBool(false);
+		std::string body = std::string("{\"ok\":") + (loaded ? "true" : "false") +
+			",\"name\":\"" + JsonEscape(name) + "\",\"status\":" + std::to_string(static_cast<int>(status));
+		if (!loaded)
+		{
+			const Json* error = decoded ? response.Get("error") : nullptr;
+			const Json* message = error ? error->Get("message") : nullptr;
+			body += ",\"error\":\"" + JsonEscape(message ? message->Str() : "Preset operation failed") + "\"";
+		}
+		body += "}";
 		return ToolWriteJson(body, capacity, out, required);
+	}
+
+	GakuStatus ToolPresetLoad(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	{
+		// AutoTools dispatches this entry point on the Unity thread.
+		if (g_api.ready && g_hasActiveSceneHandle && ActiveSceneHandle() != g_lastActiveSceneHandle)
+			return ToolWriteJson("{\"ok\":false,\"error\":\"场景切换中，请稍后重新载入预设\"}", capacity, out, required);
+		return ToolPresetRequest("lighting.preset.load", argsJson, capacity, out, required);
+	}
+
+	GakuStatus ToolPresetSave(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	{
+		return ToolPresetRequest("lighting.preset.save", argsJson, capacity, out, required);
+	}
+
+	GakuStatus ToolLightLimit(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	{
+		Json args;
+		if (!argsJson || !ParseJson(argsJson, args) || args.kind != Json::Object)
+			return ToolWriteJson(R"({"ok":false,"error":"Invalid light budget parameters"})", capacity, out, required);
+		if (const Json* limit = args.Get("limit"))
+		{
+			const double value = limit->Num(-1);
+			if (!(value >= 4 && value <= kHardMaxCreatedLights) || std::floor(value) != value)
+				return ToolWriteJson(R"({"ok":false,"error":"Light budget must be an integer from 4 to 32"})", capacity, out, required);
+			g_lightLimit.store(static_cast<int>(value), std::memory_order_relaxed);
+		}
+		return ToolWriteJson("{\"ok\":true,\"limit\":" + std::to_string(g_lightLimit.load(std::memory_order_relaxed)) + '}',
+			capacity, out, required);
+	}
+
+	GakuStatus ToolCreateLight(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	{
+		Json args;
+		if (!argsJson || !ParseJson(argsJson, args) || args.kind != Json::Object)
+			return ToolWriteJson("{\"ok\":false,\"error\":\"Invalid light parameters\"}", capacity, out, required);
+		if (!g_api.ready || !g_hasActiveSceneHandle || ActorSuspendedBySceneChange() ||
+			ActiveSceneHandle() != g_lastActiveSceneHandle)
+			return ToolWriteJson("{\"ok\":false,\"error\":\"请等待场景载入完成\"}", capacity, out, required);
+		const std::string request = std::string(R"({"v":1,"id":9020,"type":"request","method":"lighting.create","params":)") + argsJson + '}';
+		char buffer[1024]{};
+		uint32_t needed = 0;
+		Json response;
+		if (WebHandleMessage(nullptr, request.c_str(), sizeof(buffer), buffer, &needed) == GAKU_OK && ParseJson(buffer, response))
+		{
+			const Json* success = response.Get("ok");
+			const Json* payload = response.Get("result");
+			const Json* name = payload ? payload->Get("name") : nullptr;
+			if (success && success->AsBool(false) && name)
+				return ToolWriteJson("{\"ok\":true,\"name\":\"" + JsonEscape(name->Str()) + "\"}", capacity, out, required);
+			const Json* error = response.Get("error");
+			const Json* message = error ? error->Get("message") : nullptr;
+			if (message)
+				return ToolWriteJson("{\"ok\":false,\"error\":\"" + JsonEscape(message->Str()) + "\"}", capacity, out, required);
+		}
+		return ToolWriteJson("{\"ok\":false,\"error\":\"Light create request failed\"}", capacity, out, required);
 	}
 
 	GakuStatus ToolReset(void*, const char*, uint32_t capacity, char* out, uint32_t* required)
@@ -7580,8 +8200,37 @@ namespace
 		std::vector<char> buffer(1024, 0);
 		uint32_t needed = 0;
 		const GakuStatus status = WebHandleMessage(nullptr, request.c_str(), static_cast<uint32_t>(buffer.size()), buffer.data(), &needed);
-		const std::string body = std::string("{\"ok\":") + (status == GAKU_OK ? "true" : "false") + "}";
+		Json response;
+		const bool decoded = status == GAKU_OK && ParseJson(buffer.data(), response);
+		const Json* success = decoded ? response.Get("ok") : nullptr;
+		if (success && success->AsBool(false))
+			return ToolWriteJson("{\"ok\":true}", capacity, out, required);
+		const Json* error = decoded ? response.Get("error") : nullptr;
+		const Json* message = error ? error->Get("message") : nullptr;
+		const std::string body = "{\"ok\":false,\"error\":\"" +
+			JsonEscape(message ? message->Str() : "MMD material request failed") + "\"}";
 		return ToolWriteJson(body, capacity, out, required);
+	}
+
+	GakuStatus ToolActorRigControl(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
+	{
+		Json parsed;
+		if (!argsJson || !ParseJson(argsJson, parsed) || parsed.kind != Json::Object)
+			return ToolWriteJson(R"({"ok":false,"error":"Invalid actor rig parameters"})", capacity, out, required);
+		// Share one implementation with the panel instead of keeping a second settings path.
+		const std::string request = std::string(R"({"v":1,"id":9011,"type":"request","method":"lighting.actorRigControl","params":)") +
+			argsJson + '}';
+		std::vector<char> buffer(1024, 0);
+		uint32_t needed = 0;
+		const GakuStatus status = WebHandleMessage(nullptr, request.c_str(), static_cast<uint32_t>(buffer.size()), buffer.data(), &needed);
+		Json response;
+		const bool decoded = status == GAKU_OK && ParseJson(buffer.data(), response);
+		const Json* success = decoded ? response.Get("ok") : nullptr;
+		if (success && success->AsBool(false)) return ToolWriteJson(std::string(buffer.data()), capacity, out, required);
+		const Json* error = decoded ? response.Get("error") : nullptr;
+		const Json* message = error ? error->Get("message") : nullptr;
+		return ToolWriteJson("{\"ok\":false,\"error\":\"" +
+			JsonEscape(message ? message->Str() : "actor rig control failed") + "\"}", capacity, out, required);
 	}
 
 	GakuStatus ToolActorMulti(void*, const char* argsJson, uint32_t capacity, char* out, uint32_t* required)
@@ -7653,7 +8302,7 @@ namespace
 			if (const Json* value = parsed.Get("time")) { time = value->Num(0.0); hasTime = true; }
 		}
 		const std::string request = std::string("{\"v\":1,\"id\":9007,\"type\":\"request\",\"method\":\"lighting.preview\",\"params\":{\"time\":") +
-			JsonNumber(time, 4) + "}}";
+			JsonNumber(time, 17) + "}}";
 		std::vector<char> buffer(1024, 0);
 		uint32_t needed = 0;
 		const GakuStatus status = hasTime ? WebHandleMessage(nullptr, request.c_str(), static_cast<uint32_t>(buffer.size()), buffer.data(), &needed) : GAKU_E_INVALID_ARGUMENT;
@@ -7705,6 +8354,16 @@ namespace
 			  "{\"type\":\"object\",\"properties\":{}}", &ToolDiag, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.state", "GakuLTM state: lights/tracks/motion/gain/overrides",
 			  "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", &ToolState, GAKU_AUTOTOOLS_THREAD_ANY },
+			{ "gakultm.tracks_state", "Read lighting tracks with their scene binding status",
+			  "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", &ToolTracksState, GAKU_AUTOTOOLS_THREAD_ANY },
+			{ "gakultm.created_light_state", "Read enabled state and intensity of plugin-owned Unity lights",
+			  "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", &ToolCreatedLightState, GAKU_AUTOTOOLS_THREAD_MAIN },
+			{ "gakultm.light_limit", "Read or set the current created-light budget",
+			  R"({"type":"object","properties":{"limit":{"type":"integer","minimum":4,"maximum":32}},"additionalProperties":false})", &ToolLightLimit, GAKU_AUTOTOOLS_THREAD_MAIN },
+			{ "gakultm.create_light", "Queue a light using the panel creation logic",
+			  R"({"type":"object","properties":{"kind":{"enum":["point","spot"]},"intensity":{"type":"number"}},"additionalProperties":false})", &ToolCreateLight, GAKU_AUTOTOOLS_THREAD_MAIN },
+			{ "gakultm.actor_rig_state", "Read current actor roots and Unity rig light transforms",
+			  "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", &ToolActorRigState, GAKU_AUTOTOOLS_THREAD_MAIN },
 			{ "gakultm.flash", "Flash all GakuLTM lights white for N seconds",
 			  "{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"number\"},\"intensity\":{\"type\":\"number\"}}}", &ToolFlash, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.gain", "Set GakuLTM global brightness multiplier (0.1-200)",
@@ -7712,7 +8371,9 @@ namespace
 			{ "gakultm.scan", "Re-scan scene lights (same as the panel rescan button)",
 			  "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", &ToolScan, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.preset_load", "Load a preset by file name from GakuLTM/presets",
-			  "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", &ToolPresetLoad, GAKU_AUTOTOOLS_THREAD_ANY },
+			  "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", &ToolPresetLoad, GAKU_AUTOTOOLS_THREAD_MAIN },
+			{ "gakultm.preset_save", "Save the current lighting tracks to a named preset",
+			  "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", &ToolPresetSave, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.actor_light", "Enable/disable additive actor lighting (additiveLightScale)",
 			  "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"additive\":{\"type\":\"number\"},\"strength\":{\"type\":\"number\"},\"rimPower\":{\"type\":\"number\"},\"color\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":4}},\"required\":[\"enabled\"]}", &ToolActorLight, GAKU_AUTOTOOLS_THREAD_MAIN },
 			{ "gakultm.mmd_params", "Tune mmd shader globals (rimPower/rimStrength/ambient/fill)",
@@ -7733,6 +8394,8 @@ namespace
 			  "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"enabled\"]}", &ToolMmdMaterials, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.actor_multi", "Enable per-actor key/rim rig lights for Live multi-idol scenes",
 			  "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"enabled\"]}", &ToolActorMulti, GAKU_AUTOTOOLS_THREAD_ANY },
+			{ "gakultm.actor_rig_control", "Set one actor's key/rim light enable and intensity",
+			  "{\"type\":\"object\",\"properties\":{\"actorId\":{\"type\":\"integer\",\"minimum\":1},\"role\":{\"enum\":[\"key\",\"rim\"]},\"enabled\":{\"type\":\"boolean\"},\"intensity\":{\"type\":\"number\",\"minimum\":0,\"maximum\":20}},\"required\":[\"actorId\",\"role\"]}", &ToolActorRigControl, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.scene_dump", "Dump scene GameObjects matching keywords to the log",
 			  "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"}},\"additionalProperties\":false}", &ToolSceneDump, GAKU_AUTOTOOLS_THREAD_ANY },
 			{ "gakultm.beam_template", "Set preferred scene GameObject name to clone as light beam visual",
@@ -7815,36 +8478,31 @@ namespace
 		const TickAudit audit{};
 		++g_tickCount;
 		const auto now = std::chrono::steady_clock::now();
-		RefreshCameraInfo();
-		{
-			std::lock_guard<std::mutex> lock(g_mutex);
-			ProcessQueuesLocked();
-			if (!g_retiredTracks.empty())
-			{
-				for (Track& retired : g_retiredTracks)
-				{
-					UnrootHandle(retired.componentHandle);
-					UnrootHandle(retired.transformHandle);
-				}
-				g_retiredTracks.clear();
-			}
-		}
 		// 场景切换检测：旧场景里的场景灯/自建灯会随场景卸载被销毁，
 		// 此时若继续 Apply / 接管 / 标记维护就会对已销毁的 UnityEngine 对象写属性，
 		// 在受保护 GameAssembly 上表现为 GC 崩溃（GameAssembly+0x82AA770 等）。
-		if (now >= g_nextSceneCheck)
 		{
-			g_nextSceneCheck = now + std::chrono::milliseconds(250);
 			const int activeScene = ActiveSceneHandle();
-			if (activeScene != 0 && g_hasActiveSceneHandle && activeScene != g_lastActiveSceneHandle)
+			if (activeScene == 0)
 			{
+				static bool loggedZero = false;
+				if (!loggedZero) { loggedZero = true; Log("[LTM] active scene unavailable; pausing lighting updates"); }
+				return;
+			}
+			if (g_hasActiveSceneHandle && activeScene != g_lastActiveSceneHandle)
+			{
+				std::lock_guard<std::mutex> lock(g_mutex);
 				g_lastSceneChangeTick.store(GetTickCount64(), std::memory_order_relaxed);
 				Log("[LTM] scene changed %d -> %d; dropping stale lights=%zu tracks=%zu",
 					g_lastActiveSceneHandle, activeScene, g_lights.size(), g_tracks.size());
-				std::lock_guard<std::mutex> lock(g_mutex);
 				for (Track& old : g_tracks) g_retiredTracks.push_back(std::move(old));
 				g_tracks.clear();
-				g_lights.clear();
+				g_createQueue.clear();
+				g_deleteQueue.clear();
+				g_disableQueue.clear();
+				g_moveQueue.clear();
+				g_sceneOverrideRequest.store(-1, std::memory_order_relaxed);
+				ClearSceneLightReferencesLocked();
 				g_createdIds.clear();
 				g_beamIds.clear();
 				g_rigOffsets.clear();
@@ -7855,15 +8513,20 @@ namespace
 				g_appliedPose.clear();
 				// 自建 Volume 是场景对象，会随场景卸载销毁；指针直接丢弃，不再触碰。
 				g_actor.found = false;
+				PublishActorInfo(false, "场景已切换，等待人物打光");
 				g_actor.volumeObjects.clear();
 				g_actor.volumeObject = nullptr;
 				g_actor.volumeComponent = nullptr;
-				RestoreMmdMaterials();
+				ClearMmdMaterialsOnSceneChange();
 				g_actor.nativeSets.clear();
 				g_actor.nativeDiscovered = false;
 				g_actor.nativeSceneHandle = 0;
 				g_actor.classDefaultsCaptured = false;
 				g_actorNativeCount.store(0, std::memory_order_relaxed);
+				g_actor.adaptive = 1.0f;
+				g_actor.adaptiveTarget = 1.0f;
+				g_actor.adaptiveAt = 0;
+				g_actor.adaptiveUpdateAt = 0;
 				g_actorAdaptiveFactor.store(1.0f, std::memory_order_relaxed);
 				g_actor.additive = {};
 				for (int actorIndex = 0; actorIndex < 7; ++actorIndex)
@@ -7877,6 +8540,8 @@ namespace
 				g_followFlag.store(false, std::memory_order_relaxed);
 				g_restorePose.store(false, std::memory_order_relaxed);
 				g_previewValid = false;
+				g_hasTransportSample = false;
+				g_transport = {};
 				g_sceneOverride.store(false, std::memory_order_relaxed);
 				++g_trackRevision;
 				++g_scanRevision;
@@ -7884,17 +8549,20 @@ namespace
 				g_pendingAutoRescan = true;
 				g_autoRescanAt = now + std::chrono::milliseconds(1500);
 			}
-			if (activeScene != 0)
+			if (!g_hasActiveSceneHandle) Log("[LTM] active scene handle=%d", activeScene);
+			g_lastActiveSceneHandle = activeScene;
+			g_hasActiveSceneHandle = true;
+		}
+		RefreshCameraInfo();
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			ProcessQueuesLocked();
+			for (Track& retired : g_retiredTracks)
 			{
-				if (!g_hasActiveSceneHandle) Log("[LTM] active scene handle=%d", activeScene);
-				g_lastActiveSceneHandle = activeScene;
-				g_hasActiveSceneHandle = true;
+				UnrootHandle(retired.componentHandle);
+				UnrootHandle(retired.transformHandle);
 			}
-			else
-			{
-				static bool loggedZero = false;
-				if (!loggedZero) { loggedZero = true; Log("[LTM] active scene handle = 0 (scene api unavailable?)"); }
-			}
+			g_retiredTracks.clear();
 		}
 		if (g_pendingAutoRescan && now >= g_autoRescanAt)
 		{
@@ -8051,6 +8719,7 @@ namespace
 
 		const auto phaseStart = std::chrono::steady_clock::now();
 		PollTransport();
+		RefreshActorNamesFromMotion();
 		const auto afterPoll = std::chrono::steady_clock::now();
 		EnsureActorEntry();
 		TryRegisterAutoTools();
@@ -8097,6 +8766,8 @@ namespace
 		if (!RenderFrameHookActive()) MainThreadBeamUpdate();
 		EnforceSceneOverride();
 		MaintainMarkers();
+		// Resource loading and material writes run after scene cleanup in Tick.
+		MaintainMmdMaterials();
 		if (RenderFrameHookActive()) return; // Actor 状态由 RenderFrame 回调独占维护
 		MaintainActorLighting(); // 无可用渲染钩子时，Tick 作为唯一回退执行路径
 		{
@@ -8105,7 +8776,6 @@ namespace
 			if (g_follow) ApplyPoseLocked(false);
 		}
 		ApplyActorLightingWrites();
-		MaintainMmdMaterials();
 		MaintainActorMulti(); // 无可用渲染钩子时，多人打光与单人路径共用 Tick 回退
 	}
 

@@ -5,11 +5,13 @@
 用于在**偶像摄影（摄影棚）**和 **Live 场景**中放置、编排灯光，加载/保存预设，并跟随
 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴联动变化。
 
-> **当前唯一推荐版本：`v0.9.84-wip`**（见 [Releases](../../releases)）
+> **当前推荐版本：`v0.9.95`**（见 [Releases](../../releases)）
 >
-> - 面板「附加光」生效，人物亮度随数值明显变化
-> - 头发 / 面部光影接近原生，近景无明显色块
-> - **不含光柱**（实验功能，见下方归档说明）
+> - 自动打轴：跟随 GakuMotion 时间轴打关键帧，拖动菱形实时跟手
+> - 多人 Live：按角色显示真实姓名，每人主光/轮廓光可独立开关与调光
+> - Blender 互换：点光/聚光预设可双向导入导出
+> - 完整说明：[`releases/v0.9.95/RELEASE_NOTES.md`](releases/v0.9.95/RELEASE_NOTES.md)
+> - 旧版本（`v0.8.2-photo` / `v0.9.84-wip` 等）仅作归档
 
 ---
 

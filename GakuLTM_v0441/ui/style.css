@@ -288,6 +288,13 @@ button, input { font: inherit; color: inherit; }
 ::-webkit-scrollbar-thumb { background: #2b3240; border-radius: 6px; border: 2px solid #101318; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+.actor-rig-card { margin: 8px 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.actor-rig-card > strong { display: block; margin-bottom: 6px; }
+.actor-rig-row { display: grid; grid-template-columns: 92px 1fr 38px; align-items: center; gap: 8px; margin: 5px 0; }
+.actor-rig-row label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.actor-rig-row input[type="range"] { width: 100%; }
+.actor-rig-value { text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
+
 .gain-field { display: flex; align-items: center; gap: 4px; color: var(--dim); font-size: 11px; white-space: nowrap; }
 .gain-field input { width: 58px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: #101318; color: var(--text); }
 

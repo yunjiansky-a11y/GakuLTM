@@ -1,47 +1,50 @@
-# 一键发布脚本（需要先 gh auth login）
-# 用法：
-#   powershell -ExecutionPolicy Bypass -File publish.ps1 `
-#     -LegacyZip "D:\文档\deepseek-harness\default-workspace\gakultm\dist\GakuLTM_v0.8.2-photo_WIP.zip" `
-#     -LatestZip "D:\文档\deepseek-harness\default-workspace\gakultm\dist\GakuLTM_v0.9.38-wip.zip"
+# 一键发布：更新仓库简介 + 创建 GitHub Release
+# 用法（需要先 gh auth login）：
+#   powershell -ExecutionPolicy Bypass -File publish.ps1 -Version v0.9.95 -Zip .\dist\GakuLTM-v0.9.95.zip
+# 不传 -Zip 时只更新简介与 Release 说明，不附安装包。
 param(
-    [string]$LegacyZip = "",
-    [string]$LatestZip = "",
-    [string]$Repo = "GakuLTM",
-    [string]$Owner = ""
+    [string]$Version = 'v0.9.95',
+    [string]$Zip = '',
+    [string]$Repo = 'GakuLTM',
+    [string]$Owner = '',
+    [string]$Title = '',
+    [switch]$NoLatest
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
+
+$description = '《学园偶像大师》PC 版 GakuLoader 插件：按 GakuMotion 时间轴给 Live 灯光打关键帧，支持点光/聚光、人物补光与多人独立灯组，并可与 Blender 双向互换灯光预设。'
 
 gh auth status *> $null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "未登录 GitHub，请先执行: gh auth login" -ForegroundColor Yellow
     exit 1
 }
-if (-not $Owner) {
-    $Owner = (gh api user --jq .login).Trim()
-}
+if (-not $Owner) { $Owner = (gh api user --jq .login).Trim() }
 $full = "$Owner/$Repo"
 
-if ((gh repo view $full *> $null; $LASTEXITCODE) -ne 0) {
-    Write-Host "创建仓库 $full ..."
-    gh repo create $full --public --source . --push
-} else {
-    Write-Host "推送 main 到 $full ..."
-    git push -u origin main
+$notes = Join-Path "releases" (Join-Path $Version 'RELEASE_NOTES.md')
+if (-not (Test-Path -LiteralPath $notes)) {
+    throw "缺少发布说明：$notes"
 }
+if (-not $Title) { $Title = "GakuLTM $Version" }
 
-if ($LegacyZip -and (Test-Path -LiteralPath $LegacyZip)) {
-    Write-Host "创建 Release v0.8.2-photo ..."
-    gh release create v0.8.2-photo $LegacyZip `
-        --title "v0.8.2-photo 古早测试版（仅供参考）" `
-        --notes-file "releases/v0.8.2-photo/RELEASE_NOTES.md"
-}
-if ($LatestZip -and (Test-Path -LiteralPath $LatestZip)) {
-    Write-Host "创建 Release v0.9.38-wip ..."
-    gh release create v0.9.38-wip $LatestZip `
-        --title "v0.9.38-wip 最新进度（开发中）" `
-        --notes-file "releases/v0.9.38-wip/RELEASE_NOTES.md"
-}
+Write-Host "更新仓库简介 → $full"
+gh repo edit $full --description $description
+if ($LASTEXITCODE -ne 0) { throw '设置仓库简介失败' }
 
-Write-Host "完成：https://github.com/$full/releases" -ForegroundColor Green
+$files = @()
+if ($Zip -and (Test-Path -LiteralPath $Zip)) { $files = @($Zip) }
+elseif ($Zip) { throw "安装包不存在：$Zip" }
+
+$ghArgs = @('release', 'create', $Version) + $files + @(
+    '--repo', $full, '--title', $Title, '--notes-file', $notes, '--verify-tag'
+)
+if (-not $NoLatest) { $ghArgs += '--latest' }
+
+Write-Host "创建 Release $Version ..."
+& gh @ghArgs
+if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+
+Write-Host "完成：https://github.com/$full/releases/tag/$Version" -ForegroundColor Green

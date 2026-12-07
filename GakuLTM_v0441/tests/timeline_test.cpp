@@ -48,6 +48,9 @@ namespace
 		Json bad;
 		Check(!ParseJson("{\"a\":", bad), "json rejects truncated");
 		Check(!ParseJson("not json", bad), "json rejects garbage");
+		Check(!ParseJson("{} trailing", bad), "json rejects trailing garbage");
+		Check(!ParseJson(std::string("{}\0suffix", 9), bad), "json rejects embedded NUL");
+		Check(ParseJson("\xEF\xBB\xBF{} \r\n", bad), "json accepts UTF-8 BOM and trailing whitespace");
 
 		Check(JsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd", "json escape");
 		Check(JsonNumber(1.5) == "1.5", "json number format");
@@ -108,6 +111,12 @@ namespace
 			Check(dotStart < 1.0f && dotEnd < 1.0f, "sample midpoint rotation between keys");
 		}
 		Check(pose.enabled, "sample midpoint uses left enabled");
+		Track fractional = track;
+		fractional.keys.back().time = 2.0 / 24.0;
+		Check(SampleTrack(fractional, 0.0833333333333333, pose) && !pose.enabled,
+			"fractional cue survives decimal round-trip at final key");
+		Check(SampleTrack(fractional, 2.0 / 24.0 - 1e-8, pose) && pose.enabled,
+			"step remains unchanged before the cue tolerance");
 
 		// 颜色/亮度关键帧插值
 		Track lit = MakeTrack();
@@ -145,6 +154,7 @@ namespace
 			std::lock_guard<std::mutex> lock(g_mutex);
 			g_tracks.clear();
 			g_tracks.push_back(MakeTrack());
+			g_tracks.back().keys.back().time = 4096.0 / 24.0;
 			g_follow = true;
 		}
 		const std::string payload = [&] {
@@ -165,6 +175,11 @@ namespace
 		Check(Near(tracks[0].color.g, 0.5f), "tracks color");
 		Check(Near(tracks[0].keys[1].position.x, 6.0f), "tracks key position");
 		Check(!tracks[0].keys[1].enabled, "tracks key enabled");
+		const double fractionalCue = 4096.0 / 24.0;
+		Check(tracks[0].keys[1].time == fractionalCue, "saved tracks retain fractional cue time");
+		Pose restoredPose;
+		Check(SampleTrack(tracks[0], fractionalCue, restoredPose) && !restoredPose.enabled,
+			"saved track switches off exactly at the original fractional cue");
 
 		// 非法数据被拒绝
 		Json invalid;
@@ -172,6 +187,34 @@ namespace
 		std::vector<Track> rejected;
 		bool rejectedFollow = true;
 		Check(!TracksFromJson(invalid, rejected, rejectedFollow), "invalid tracks rejected");
+
+		Json boundary;
+		Check(ParseJson(R"({"follow":false,"tracks":[{"name":"Limit Test","keys":[{"t":1}]}]})", boundary),
+			"track limit fixture parses");
+		auto& list = boundary.object.back().array;
+		auto& keys = list.front().object.back().array;
+		const Json key = keys.front();
+		keys.resize(4096, key);
+		for (size_t index = 0; index < keys.size(); ++index)
+			keys[index].object.front().number = static_cast<double>(index + 1);
+		Check(TracksFromJson(boundary, rejected, rejectedFollow) && rejected.size() == 1 &&
+			rejected.front().keys.size() == 4096 && rejected.front().keys.back().time == 4096,
+			"4096-key track retains its endpoint");
+		keys.push_back(key);
+		std::string limitError;
+		rejectedFollow = true;
+		Check(!TracksFromJson(boundary, rejected, rejectedFollow, &limitError) &&
+			limitError.find("4096") != std::string::npos && limitError.find("Limit Test") != std::string::npos,
+			"oversized light track reports its name and limit");
+		Check(rejectedFollow && rejected.size() == 1 && rejected.front().keys.size() == 4096,
+			"rejecting oversized track leaves outputs intact");
+		keys.clear();
+		const Json trackFixture = list.front();
+		list.resize(64, trackFixture);
+		Check(TracksFromJson(boundary, rejected, rejectedFollow) && rejected.size() == 64, "64 tracks accepted");
+		list.push_back(trackFixture);
+		Check(!TracksFromJson(boundary, rejected, rejectedFollow, &limitError) && rejected.size() == 64 &&
+			limitError.find("64") != std::string::npos, "65 tracks rejected without truncation");
 
 		// 关键帧乱序也应收敛为升序
 		Json unordered;
@@ -185,6 +228,18 @@ namespace
 		Check(TracksFromJson(unordered, sorted, sortedFollow), "unordered tracks accepted");
 		Check(sorted.size() == 1 && sorted[0].keys.size() == 2, "unordered keys count");
 		Check(sorted[0].keys[0].time == 1.0 && sorted[0].keys[1].time == 5.0, "keys sorted ascending");
+
+		Json duplicateCues;
+		const char* duplicatePayload = R"({"tracks":[{"name":"Duplicate cues","keys":[
+			{"t":1,"en":true,"int":8},{"t":0,"en":false,"int":9},{"t":2,"en":false,"int":7},
+			{"t":0,"en":true,"int":0},{"t":2,"en":true,"int":3},{"t":1,"en":false,"int":2}]}]})";
+		Check(ParseJson(duplicatePayload, duplicateCues) && TracksFromJson(duplicateCues, sorted, sortedFollow) &&
+			sorted.size() == 1 && sorted.front().keys.size() == 3, "duplicate cue times produce one key each");
+		Pose duplicatePose;
+		Check(!sorted.empty() && SampleTrack(sorted.front(), 0, duplicatePose) && duplicatePose.enabled &&
+			Near(duplicatePose.intensity, 0) && SampleTrack(sorted.front(), 1, duplicatePose) && !duplicatePose.enabled &&
+			Near(duplicatePose.intensity, 2) && SampleTrack(sorted.front(), 2, duplicatePose) && duplicatePose.enabled &&
+			Near(duplicatePose.intensity, 3), "last duplicate wins at start, middle and final cues");
 
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_tracks.clear();
@@ -280,12 +335,41 @@ namespace
 			g_presetDir = dir.wstring();
 			g_tracks.clear();
 			g_tracks.push_back(MakeTrack());
+			g_tracks.back().keys.back().time = 4096.0 / 24.0;
 			g_follow = true;
 		}
 		GakuStatus status = GAKU_OK;
 		const std::string save = CallPanel("{\"v\":1,\"id\":20,\"type\":\"request\",\"method\":\"lighting.preset.save\",\"params\":{\"name\":\"测试预设\"}}", status);
 		Json saveJson;
 		Check(ParseJson(save, saveJson) && saveJson.Get("ok") && saveJson.Get("ok")->AsBool(false), "preset save ok");
+
+		const auto savedPath = PresetPath("测试预设");
+		const auto readSaved = [&] {
+			std::ifstream input(std::filesystem::path(savedPath), std::ios::binary);
+			return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+		};
+		const auto original = readSaved();
+		const char* saveAgain = R"({"v":1,"id":26,"type":"request","method":"lighting.preset.save","params":{"name":"测试预设"}})";
+		const auto originalPath = g_tracks.front().path;
+		g_tracks.front().path.assign(kPresetFileLimit, 'x');
+		Json oversized;
+		Check(ParseJson(CallPanel(saveAgain, status), oversized) && oversized.Get("ok") &&
+			!oversized.Get("ok")->AsBool(true) && readSaved() == original && !original.empty(),
+			"oversized save preserves prior preset bytes");
+		g_tracks.front().path = originalPath;
+		const HANDLE locked = CreateFileW(savedPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		Check(locked != INVALID_HANDLE_VALUE, "locked preset fixture opens");
+		if (locked != INVALID_HANDLE_VALUE)
+		{
+			Json failedSave;
+			Check(ParseJson(CallPanel(saveAgain, status), failedSave) && failedSave.Get("ok") &&
+				!failedSave.Get("ok")->AsBool(true), "failed replacement reports save failure");
+			CloseHandle(locked);
+			Check(readSaved() == original, "failed replacement preserves prior preset bytes");
+		}
+		Check(std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator{}) == 1,
+			"failed saves leave no temporary files");
 
 		const std::string list = CallPanel("{\"v\":1,\"id\":21,\"type\":\"request\",\"method\":\"lighting.presets\",\"params\":{}}", status);
 		Json listJson;
@@ -307,7 +391,88 @@ namespace
 			std::lock_guard<std::mutex> lock(g_mutex);
 			Check(g_tracks.size() == 1 && g_tracks[0].name == "Spot Light", "preset load model");
 			Check(g_follow, "preset load follow");
+			Pose pose;
+			const double cue = 4096.0 / 24.0;
+			Check(g_tracks.size() == 1 && g_tracks.front().keys.size() == 2 &&
+				g_tracks.front().keys.back().time == cue && SampleTrack(g_tracks.front(), cue, pose) && !pose.enabled,
+				"preset save and reload preserve the fractional switch cue");
 		}
+
+		{
+			std::ofstream fixture(dir / "restore-native.json", std::ios::binary);
+			fixture << R"({"follow":false,"disableSceneLights":false,"tracks":[]})";
+		}
+		g_sceneOverrideRequest.store(1);
+		const std::string restore = CallPanel(R"({"v":1,"id":24,"type":"request","method":"lighting.preset.load","params":{"name":"restore-native"}})", status);
+		Json restoreJson;
+		Check(ParseJson(restore, restoreJson) && restoreJson.Get("ok") && restoreJson.Get("ok")->AsBool(false), "non-SOS native-light preset loads");
+		Check(g_sceneOverrideRequest.exchange(-1) == 0, "explicit false restores scene lighting after preset switching");
+		std::filesystem::remove(dir / "restore-native.json", error);
+
+		g_createdIds.insert(4321);
+		g_createQueue.push_back(CreateRequest{});
+		const auto revisionBeforeRig = g_trackRevision;
+		{
+			std::ofstream fixture(dir / "empty-rig.json", std::ios::binary);
+			fixture << R"({"tracks":[],"rig":[{"name":"重复灯"},{"name":"重复灯"}]})";
+		}
+		const char* loadRig = R"({"v":1,"id":25,"type":"request","method":"lighting.preset.load","params":{"name":"empty-rig"}})";
+		Json rigResponse;
+		Check(ParseJson(CallPanel(loadRig, status), rigResponse) && rigResponse.Get("ok") &&
+			!rigResponse.Get("ok")->AsBool(true), "duplicate rig names rejected");
+		Check(g_trackRevision == revisionBeforeRig && g_createQueue.size() == 1 && g_disableQueue.empty(),
+			"invalid rig leaves queued edits alone");
+		{
+			std::ofstream fixture(dir / "empty-rig.json", std::ios::binary);
+			fixture << R"({"tracks":[],"rig":[]})";
+		}
+		const auto previousLimit = g_lightLimit.exchange(4);
+		const auto previousGain = g_gain.load();
+		{
+			std::ofstream fixture(dir / "empty-rig.json", std::ios::binary);
+			fixture << R"({"gain":77,"tracks":[],"rig":[{"name":"A"},{"name":"B"},{"name":"C"},{"name":"D"},{"name":"E"}]})";
+		}
+		Json overBudget;
+		Check(ParseJson(CallPanel(loadRig, status), overBudget) && overBudget.Get("ok") &&
+			!overBudget.Get("ok")->AsBool(true) && overBudget.Get("error") &&
+			overBudget.Get("error")->Get("code") && overBudget.Get("error")->Get("code")->Str() == "limit",
+			"preset exceeding the light budget reports a limit error");
+		Check(g_trackRevision == revisionBeforeRig && g_createQueue.size() == 1 &&
+			g_disableQueue.empty() && g_gain.load() == previousGain,
+			"over-budget preset preserves current queues and gain");
+		{
+			std::ofstream fixture(dir / "empty-rig.json", std::ios::binary);
+			fixture << R"({"tracks":[],"rig":[{"name":"A"},{"name":"B"},{"name":"C"},{"name":"D"}]})";
+		}
+		Json atBudget;
+		Check(ParseJson(CallPanel(loadRig, status), atBudget) && atBudget.Get("ok") &&
+			atBudget.Get("ok")->AsBool(false) && g_createQueue.size() == 4 && g_createQueue.back().name == "D",
+			"preset at the light budget queues every requested light");
+		g_lightLimit.store(previousLimit);
+		g_disableQueue.clear();
+		g_createQueue.assign(1, CreateRequest{});
+		{
+			std::ofstream fixture(dir / "empty-rig.json", std::ios::binary);
+			fixture << R"({"tracks":[],"rig":[]})";
+		}
+		const auto revisionBeforeTransition = g_trackRevision;
+		const auto beforeSceneTick = g_lastSceneChangeTick.exchange(GetTickCount64());
+		Json transitioning;
+		Check(ParseJson(CallPanel(loadRig, status), transitioning) && transitioning.Get("ok") &&
+			!transitioning.Get("ok")->AsBool(true) && transitioning.Get("error") &&
+			transitioning.Get("error")->Get("code") && transitioning.Get("error")->Get("code")->Str() == "scene_changing",
+			"preset load reports scene transition");
+		Check(g_trackRevision == revisionBeforeTransition && g_createQueue.size() == 1 && g_disableQueue.empty(),
+			"scene transition rejection preserves current lighting requests");
+		g_lastSceneChangeTick.store(beforeSceneTick);
+		Json emptyRigResponse;
+		Check(ParseJson(CallPanel(loadRig, status), emptyRigResponse) && emptyRigResponse.Get("ok") &&
+			emptyRigResponse.Get("ok")->AsBool(false), "explicit empty rig loads");
+		Check(g_createQueue.empty() && g_disableQueue == std::vector<int>{4321},
+			"empty rig cancels queued creation and schedules old lights for disable");
+		g_disableQueue.clear();
+		g_createdIds.erase(4321);
+		std::filesystem::remove(dir / "empty-rig.json", error);
 
 		const std::string remove = CallPanel("{\"v\":1,\"id\":23,\"type\":\"request\",\"method\":\"lighting.preset.delete\",\"params\":{\"name\":\"测试预设\"}}", status);
 		Json removeJson;
@@ -349,6 +514,52 @@ namespace
 				Check(g_createQueue[0].templateId == 0, "create template optional");
 			}
 			g_createQueue.clear();
+		}
+
+		{
+			const int oldLimit = g_lightLimit.exchange(4);
+			auto oldLights = std::move(g_lights);
+			int fakeComponent = 0;
+			LightInfo disabled;
+			disabled.id = 42;
+			disabled.name = "Disabled fixture";
+			disabled.component = &fakeComponent;
+			disabled.enabled = false;
+			g_lights = { disabled };
+			g_createdIds = { 1, 2, 3, 4 };
+			const auto requestCreate = [&] {
+				Json response;
+				ParseJson(CallPanel(R"({"v":1,"id":30,"type":"request","method":"lighting.create","params":{}})", status), response);
+				return response;
+			};
+			const Json nativeRejected = requestCreate();
+			const auto* error = nativeRejected.Get("error");
+			Check(error && error->Get("message") && error->Get("message")->Str().find("4") != std::string::npos &&
+				g_createQueue.empty(), "disabled native light cannot supply capacity and error reports current limit");
+			g_lights.front().id = 4;
+			const Json pooled = requestCreate();
+			Check(pooled.Get("ok") && pooled.Get("ok")->AsBool(false) && g_createQueue.size() == 1,
+				"one reusable light supplies one pending create slot");
+			const Json oversubscribed = requestCreate();
+			Check(oversubscribed.Get("ok") && !oversubscribed.Get("ok")->AsBool(true) && g_createQueue.size() == 1,
+				"the same reusable light cannot satisfy two pending creates");
+			g_lights.front().enabled = true;
+			g_createQueue.resize(4);
+			g_createQueue[2].name = "Third request";
+			ProcessQueuesLocked();
+			Check(g_createQueue.size() == 2 && g_createQueue.front().name == "Third request",
+				"budget rejections count toward the per-tick limit and preserve queue order");
+			g_createdIds.clear();
+			const auto oldStringNew = g_api.stringNew;
+			g_api.stringNew = nullptr;
+			g_createQueue.resize(4);
+			ProcessQueuesLocked();
+			Check(g_createQueue.size() == 2, "failed creations count toward the per-tick limit");
+			g_api.stringNew = oldStringNew;
+			g_createQueue.clear();
+			g_createdIds.clear();
+			g_lights = std::move(oldLights);
+			g_lightLimit.store(oldLimit);
 		}
 
 		const std::string move = CallPanel(
@@ -532,6 +743,71 @@ namespace
 		Check(g_actors.size() == 2 && g_actors[0].id == 1 && g_actors[1].id == 2,
 			"actor multi assigns stable ids");
 		Check(statusText().find("待命") != std::string::npos, "actor multi status when disabled");
+		{
+			GakuStatus status = GAKU_OK;
+			const auto reply = CallPanel(R"({"v":1,"id":71,"type":"request","method":"lighting.actorRigControl","params":{"actorId":1,"role":"key","enabled":false,"intensity":1.25}})", status);
+			Json response;
+			Check(ParseJson(reply, response) && response.Get("ok") && response.Get("ok")->AsBool(), "actor rig panel control succeeds");
+			Check(!g_actorRigSettings[1].enabled[0] && Near(g_actorRigSettings[1].intensity[0], 1.25f) &&
+				g_actorRigSettings[1].enabled[1] && !g_actorRigSettings.count(2), "actor rig control only modifies the selected actor and role");
+			const auto readback = CallPanel(R"({"v":1,"id":72,"type":"request","method":"lighting.actorRigState","params":{}})", status);
+			Check(ParseJson(readback, response) && readback.find("1.25") != std::string::npos, "actor rig settings round-trip through panel state");
+		}
+		{
+			// A rig lamp the user switched off must stay with its actor instead of becoming a free pool slot.
+			LightInfo offRig;
+			offRig.id = -803;
+			offRig.component = &offRig;
+			BuildActorRigLightName(1, 0, offRig.name);
+			offRig.enabled = false;
+			g_createdIds.insert(offRig.id);
+			g_actorMultiEnabled.store(true);
+			Check(!IsUnreservedLightLocked(offRig), "actor-switched-off rig light stays reserved for its actor");
+			LightInfo otherRig = offRig;
+			otherRig.id = -804;
+			BuildActorRigLightName(2, 0, otherRig.name);
+			g_createdIds.insert(otherRig.id);
+			Check(IsUnreservedLightLocked(otherRig), "another actor's switch does not reserve this light");
+			g_actorMultiEnabled.store(false);
+			Check(IsUnreservedLightLocked(offRig), "rig light becomes reusable again once multi lighting is off");
+			g_createdIds.erase(offRig.id);
+			g_createdIds.erase(otherRig.id);
+		}
+
+		// Exercise an individual departure without a Unity runtime or a scene change.
+		{
+			LightInfo leaving;
+			LightInfo staying;
+			leaving.id = -801;
+			staying.id = -802;
+			BuildActorRigLightName(1, 0, leaving.name);
+			BuildActorRigLightName(2, 0, staying.name);
+			g_lights.push_back(leaving);
+			g_lights.push_back(staying);
+			g_createdIds.insert(leaving.id);
+			g_createdIds.insert(staying.id);
+			g_createQueue.push_back(MakeActorRigRequest(g_actors[0], 1));
+			g_createQueue.push_back(MakeActorRigRequest(g_actors[1], 1));
+			const std::string stayingRequest = g_createQueue.back().name;
+			const ULONGLONG departureNow = GetTickCount64();
+			g_actorSeenTick[0].store(departureNow - kActorSeenTtlMs - 100);
+			g_actors[0].lastSeenTick = departureNow - kActorSeenTtlMs - 100;
+			ActorPoseCallback(nullptr, actorB);
+			MaintainActorMulti();
+			Check(g_actors.size() == 1 && g_actors[0].id == 2, "single departure preserves remaining actor id");
+			Check(g_disableQueue == std::vector<int>{leaving.id}, "single departure disables only departing actor's light");
+			Check(g_createQueue.size() == 1 && g_createQueue[0].name == stayingRequest,
+				"single departure preserves only remaining actor's queued light");
+			g_createQueue.clear();
+			g_disableQueue.clear();
+			g_createdIds.erase(leaving.id);
+			g_createdIds.erase(staying.id);
+			g_lights.resize(g_lights.size() - 2);
+			resetState();
+			ActorPoseCallback(nullptr, actorA);
+			ActorPoseCallback(nullptr, actorB);
+			MaintainActorMulti();
+		}
 
 		// 状态字段：即使多人补光未开启，面板也能看到识别到几个角色。
 		GakuStatus status = GAKU_OK;
@@ -556,15 +832,21 @@ namespace
 		Check(g_actorSeenCount.load() == kMaxTrackedActors, "actor multi caps tracked actors");
 
 		// 超时：不需要 Unity 调用即可清掉未再出现的角色。
+		const ULONGLONG expiryNow = GetTickCount64();
 		for (int index = 0; index < kMaxTrackedActors; ++index)
-			g_actorSeenTick[index].store(GetTickCount64() - kActorSeenTtlMs - 100);
+		{
+			g_actorSeenTick[index].store(expiryNow - kActorSeenTtlMs - 100);
+			if (index < static_cast<int>(g_actors.size()))
+				g_actors[index].lastSeenTick = expiryNow - kActorSeenTtlMs - 100;
+		}
 		MaintainActorMulti();
 		Check(g_actorCount.load() == 0 && g_actors.empty(), "actor multi expires stale actors");
-
-		// 场景切换：挂起期间不碰对象，直接清空角色表。
 		ActorPoseCallback(nullptr, actorA);
 		MaintainActorMulti();
-		Check(g_actors.size() == 1, "actor multi re-enters after expiry");
+		Check(g_actors.size() == 1 && g_actors[0].component == actorA,
+			"actor multi re-enters after expiry");
+
+		// 场景切换：挂起期间不碰对象，直接清空角色表。
 		{
 			g_lastSceneChangeTick.store(GetTickCount64());
 			MaintainActorMulti();
@@ -620,6 +902,9 @@ namespace
 		Check(BuildActorRigLightName(1, 1, rimName) && rimName == "GakuLTM Actor 01 Rim",
 			"actor rig rim light name");
 		Check(keyName != rimName, "actor rig names unique per role");
+		std::string laterKey;
+		Check(BuildActorRigLightName(101, 0, laterKey) && laterKey != keyName,
+			"actor rig names do not repeat after one hundred actors");
 		Check(!BuildActorRigLightName(0, 0, invalidName), "actor rig rejects invalid actor id");
 		Check(!BuildActorRigLightName(1, kActorRigLightsPerActor, invalidName), "actor rig rejects invalid role");
 		Check(ActorRigLightBudget(24, 8, 8) == 8, "actor rig budget fits");
@@ -627,6 +912,46 @@ namespace
 		Check(ActorRigLightBudget(24, 24, 8) == 0, "actor rig budget zero when full");
 		Check(ActorRigLightBudget(24, 8, 0) == 0, "actor rig budget zero request");
 		Check(ActorRigLightBudget(32, 30, 8) == 2, "actor rig budget respects hard cap");
+		{
+			const auto savedActors = g_actors;
+			const auto savedQueue = g_createQueue;
+			g_actors = {ActorTrack{}, ActorTrack{}};
+			g_actors[0].id = 901;
+			g_actors[0].transform = actorA;
+			g_actors[1].id = 902;
+			g_actors[1].transform = actorB;
+			g_createQueue.clear();
+			const ULONGLONG now = 10000;
+			QueueMissingActorRigLightsLocked(2, now);
+			Check(g_createQueue.size() == 2 && g_createQueue[0].name == "GakuLTM Actor 901 Key" &&
+				g_createQueue[1].name == "GakuLTM Actor 902 Key", "two available slots give both actors a key light");
+			QueueMissingActorRigLightsLocked(1, now + 1);
+			Check(g_createQueue.size() == 3 && g_createQueue[2].name == "GakuLTM Actor 901 Rim",
+				"extra slot goes to rim without requeuing pending key lights");
+			g_actors = savedActors;
+			g_createQueue = savedQueue;
+		}
+	{
+		LightInfo pooled;
+		pooled.id = -808;
+		pooled.name = rimName;
+		pooled.component = actorA;
+		pooled.enabled = false;
+		g_createdIds.insert(pooled.id);
+		Check(IsUnreservedLightLocked(pooled), "departed actor's disabled light is available for reuse");
+		CreateRequest pending;
+		pending.name = pooled.name;
+		g_createQueue.push_back(pending);
+		Check(!IsUnreservedLightLocked(pooled), "queued same-name light is reserved");
+		g_createQueue.pop_back();
+		Track track;
+		track.name = pooled.name;
+		g_tracks.push_back(track);
+		Check(!IsUnreservedLightLocked(pooled), "timeline-disabled light still belongs to its track");
+		g_tracks.pop_back();
+		g_createdIds.erase(pooled.id);
+		Check(!IsUnreservedLightLocked(pooled), "native scene light cannot enter the reuse pool");
+	}
 		{
 			ActorTrack sample;
 			sample.id = 3;
@@ -641,6 +966,23 @@ namespace
 				"actor rig rim aims at the actor");
 			Check(keyPosition.x > sample.boundsCenter.x, "actor rig key stands in front of facing");
 			Check(rimPosition.x < sample.boundsCenter.x, "actor rig rim stands behind facing");
+			sample.lastBoundsTick = 1;
+			UpdateActorRigRoot(sample, Vec3{ 1.0f, 0.0f, -2.0f });
+			Vec3 movedPosition, movedTarget;
+			ComputeActorRigPose(sample, 0, movedPosition, movedTarget);
+			Check(Near(movedTarget, keyTarget), "first root sample preserves freshly resolved bounds");
+			UpdateActorRigRoot(sample, Vec3{ 3.0f, 0.0f, -3.0f });
+			ComputeActorRigPose(sample, 0, movedPosition, movedTarget);
+			Check(Near(movedPosition, Vec3{ keyPosition.x + 2.0f, keyPosition.y, keyPosition.z - 1.0f }) &&
+				Near(movedTarget, Vec3{ keyTarget.x + 2.0f, keyTarget.y, keyTarget.z - 1.0f }),
+				"actor rig follows root translation between bounds refreshes");
+			ActorRigPoseCache cache;
+			Check(cache.NeedsWrite(1, actorA, keyPosition, keyTarget, 100), "first rig pose is written");
+			cache = { actorA, 1, keyPosition, keyTarget, 100 };
+			Check(!cache.NeedsWrite(1, actorA, keyPosition, keyTarget, 200), "unchanged rig pose skips duplicate writes");
+			Check(cache.NeedsWrite(1, actorA, movedPosition, movedTarget, 200), "actor movement updates rig immediately");
+			Check(cache.NeedsWrite(1, actorB, keyPosition, keyTarget, 200), "replaced rig transform is refreshed");
+			Check(cache.NeedsWrite(1, actorA, keyPosition, keyTarget, 1100), "unchanged rig pose refreshes after one second");
 			Check(keyPosition.y > sample.boundsCenter.y && rimPosition.y > sample.boundsCenter.y,
 				"actor rig lights sit above the actor");
 			Check((keyPosition.x != rimPosition.x) || (keyPosition.z != rimPosition.z),
@@ -675,6 +1017,127 @@ namespace
 		Check(g_actorCount.load() == 1, "actor count visible after reset");
 		Check(g_createQueue.empty(), "actor multi does not queue lights while disabled");
 		resetState();
+	}
+
+	void TestActorNames()
+	{
+		Check(CharacterCodeFromModelName("mdl_chr_kcna-base-0000") == "kcna",
+			"character code is read from the actor model name");
+		Check(CharacterCodeFromModelName("mdl_chr_kcna-base-0000_face") == "kcna",
+			"character code ignores the trailing part name");
+		Check(CharacterCodeFromModelName("Body") == "" && CharacterCodeFromModelName("mdl_chr_") == "",
+			"unrelated names produce no character code");
+		{
+			const std::string response =
+				R"({"actors":{"epoch":1,"actors":[{"token":101,"label":"x","character":"hski","displayName":"花海咲季"},)"
+				R"({"token":102,"character":"ttmr","displayName":"月村手毬"}]},"formation":{"slots":[]}})";
+			UpdateMotionActorNames(response);
+			std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+			Check(g_actorNameByCode.count("hski") && g_actorNameByCode["hski"] == "花海咲季",
+				"GakuMotion actor names are reused for the matching character code");
+			Check(g_actorNameByCode.count("ttmr") && g_actorNameByCode["ttmr"] == "月村手毬",
+				"every actor keeps its own name instead of the selected one");
+			Check(!g_actorNameByCode.count("kcna"), "unknown characters stay unnamed rather than borrowed");
+		}
+		{
+			GakuStatus status = GAKU_OK;
+			std::vector<int> savedIds;
+			std::vector<std::string> savedCodes;
+			{
+				std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+				savedIds = g_actorIdSnapshot;
+				savedCodes = g_actorCharacterSnapshot;
+				g_actorIdSnapshot = { 4, 5 };
+				g_actorCharacterSnapshot = { "hski", "zzzz" };
+			}
+			// CallPanel re-enters the panel handler, which takes the same mutex: never hold it here.
+			const std::string reply = CallPanel(
+				R"({"v":1,"id":73,"type":"request","method":"lighting.actorRigState","params":{}})", status);
+			Check(reply.find("花海咲季") != std::string::npos && reply.find("\"id\":4") != std::string::npos,
+				"panel state reports the resolved actor name");
+			Check(reply.find("\"id\":5") != std::string::npos && reply.find("zzzz") != std::string::npos,
+				"panel state keeps the code for actors without a known name");
+			std::lock_guard<std::mutex> lock(g_actorMultiMutex);
+			g_actorIdSnapshot = savedIds;
+			g_actorCharacterSnapshot = savedCodes;
+		}
+	}
+
+	void TestTrackBinding()
+	{
+		auto savedLights = std::move(g_lights);
+		auto savedTracks = std::move(g_tracks);
+		auto savedCreated = std::move(g_createdIds);
+		auto savedQueue = std::move(g_createQueue);
+		const int savedLimit = g_lightLimit.exchange(24);
+		g_lights.clear();
+		g_tracks.clear();
+		g_createdIds.clear();
+		g_createQueue.clear();
+
+		LightInfo first;
+		first.id = 1101;
+		first.name = "Key L";
+		first.path = "/Stage/A/Key L";
+		first.component = &first;
+		first.transform = &first;
+		LightInfo second = first;
+		second.id = 1102;
+		second.path = "/Stage/B/Key L";
+		LightInfo solo = first;
+		solo.id = 1103;
+		solo.name = "Solo";
+		solo.path = "/Stage/Solo";
+		g_lights = { first, second, solo };
+
+		Track byName;
+		byName.name = "Key L";
+		Track byPath;
+		byPath.name = "Key L";
+		byPath.path = "/Stage/B/Key L";
+		Track uniqueName;
+		uniqueName.name = "Solo";
+		Track missing;
+		missing.name = "Ghost";
+		g_tracks = { byName, byPath, uniqueName, missing };
+		ResolveTracksLocked();
+		Check(g_tracks[0].bindStatus == "ambiguous" && !g_tracks[0].resolved,
+			"duplicate light names are reported as ambiguous instead of guessing one");
+		Check(g_tracks[1].resolved && g_tracks[1].id == 1102 && g_tracks[1].bindStatus == "ok",
+			"a saved path picks the right light among duplicates");
+		Check(g_tracks[2].resolved && g_tracks[2].id == 1103, "a unique name still binds");
+		Check(g_tracks[3].bindStatus == "missing" && g_tracks[3].bindNote.find("没有") != std::string::npos,
+			"an absent light reports a missing reason");
+		Check(!g_tracks[3].keys.empty() || g_tracks[3].bindStatus == "missing", "keys survive a missing light");
+
+		g_createQueue.push_back(CreateRequest{});
+		g_createQueue.back().name = "Ghost";
+		ResolveTracksLocked();
+		Check(g_tracks[3].bindStatus == "pending", "a queued create is reported as pending, not missing");
+		g_createQueue.clear();
+
+		g_createdIds = { 1, 2, 3, 4 };
+		g_lightLimit.store(4);
+		ResolveTracksLocked();
+		Check(g_tracks[3].bindStatus == "budget", "a full light budget is distinguished from a missing light");
+		g_createdIds.clear();
+
+		// Late lights rebind on the next pass without a manual rescan.
+		LightInfo late;
+		late.id = 1104;
+		late.name = "Ghost";
+		late.path = "/Stage/Late/Ghost";
+		late.component = &late;
+		late.transform = &late;
+		g_lights.push_back(late);
+		ResolveTracksLocked();
+		Check(g_tracks[3].resolved && g_tracks[3].bindStatus == "ok", "a light that appears later binds automatically");
+
+		g_lightLimit.store(savedLimit);
+		g_lights = std::move(savedLights);
+		g_tracks = std::move(savedTracks);
+		g_createdIds = std::move(savedCreated);
+		g_createQueue = std::move(savedQueue);
 	}
 
 	void TestKeyboardProtocol()
@@ -754,6 +1217,20 @@ namespace
 				bool stageFollow = false;
 				Check(TracksFromJson(stageRoot, stageTracks, stageFollow), "sos stage tracks parse");
 				Check(stageTracks.size() == 10, "sos stage track count");
+			for (const Track& track : stageTracks)
+			{
+				Pose end{}, tail{}, start{}, replay{};
+				Check(SampleTrack(track, 122.0, end) && SampleTrack(track, 131.8, tail) &&
+					end.enabled == tail.enabled && Near(end.intensity, tail.intensity) &&
+					Near(end.color.r, tail.color.r) && Near(end.color.g, tail.color.g) && Near(end.color.b, tail.color.b) &&
+					end.hasRotation == tail.hasRotation && (!end.hasRotation || Near(end.rotation, tail.rotation)),
+					"sos stage holds final cue through motion tail");
+				Pose intervening{};
+				Check(SampleTrack(track, 0.0, start) && SampleTrack(track, 131.8, intervening) &&
+					SampleTrack(track, 0.0, replay) &&
+					start.enabled == replay.enabled && Near(start.intensity, replay.intensity),
+					"sos stage can resample opening cue after tail");
+			}
 			}
 		}
 		std::ifstream studioFile("presets/SOS_studio.json");
@@ -777,6 +1254,24 @@ namespace
 
 	void TestAutoTools()
 	{
+		const double previousPreviewTime = g_previewTime;
+		const bool previousPreviewValid = g_previewValid;
+		char previewResponse[128]{};
+		uint32_t previewRequired = 0;
+		Check(ToolPreview(nullptr, R"({"time":170.66666666666666})", sizeof(previewResponse), previewResponse,
+			&previewRequired) == GAKU_OK && g_previewValid && g_previewTime == 4096.0 / 24.0,
+			"autotools preview preserves exact fractional frame time");
+		g_previewTime = previousPreviewTime;
+		g_previewValid = previousPreviewValid;
+		bool unavailableValue = true;
+		Check(!TryReadBool(nullptr, nullptr, unavailableValue) && unavailableValue,
+			"unavailable Unity boolean read preserves caller fallback");
+		char rigBuffer[256]{};
+		uint32_t rigRequired = 0;
+		Json rigState;
+		Check(ToolActorRigState(nullptr, "{}", sizeof(rigBuffer), rigBuffer, &rigRequired) == GAKU_OK &&
+			ParseJson(rigBuffer, rigState) && rigState.Get("available") && !rigState.Get("available")->AsBool(true),
+			"actor rig readback reports unavailable without Unity");
 		uint32_t required = 0;
 		Check(ToolState(nullptr, "{}", 0, nullptr, &required) == GAKU_E_SIZE, "autotools state asks size");
 		Check(required > 16, "autotools state required size");
@@ -787,6 +1282,11 @@ namespace
 		Check(ParseJson(state, stateJson), "autotools state json");
 		Check(state.find("\"plugin\":\"gakultm\"") != std::string::npos, "autotools state plugin");
 		Check(state.find("\"motion\"") != std::string::npos, "autotools state motion block");
+		const Json* fill = stateJson.Get("actorFill");
+		Check(fill && fill->Get("requested") && fill->Get("volumeReady"), "autotools distinguishes requested and ready actor fill");
+		Check(fill && fill->Get("nativeDiscoveryEnabled") &&
+			fill->Get("nativeDiscoveryEnabled")->AsBool(!kNativeActorDiscoveryEnabled) == kNativeActorDiscoveryEnabled,
+			"autotools reports whether native actor discovery is enabled");
 
 		required = 0;
 		Check(ToolFlash(nullptr, "{\"seconds\":1,\"intensity\":8}", 0, nullptr, &required) == GAKU_E_SIZE, "autotools flash size");
@@ -814,6 +1314,134 @@ namespace
 		buffer.assign(required, 0);
 		Check(ToolPresetLoad(nullptr, "{}", required, buffer.data(), &required) == GAKU_OK, "autotools preset response");
 		Check(std::string(buffer.data()).find("name required") != std::string::npos, "autotools preset requires name");
+
+		const auto previousDir = g_presetDir;
+		g_presetDir.clear();
+		const auto revision = g_trackRevision;
+		const auto trackCount = g_tracks.size();
+		buffer.assign(4096, 0);
+		Check(ToolPresetLoad(nullptr, "{\"name\":\"...\"}", static_cast<uint32_t>(buffer.size()), buffer.data(), &required) == GAKU_OK,
+			"autotools reports invalid preset through JSON");
+		Json failedLoad;
+		Check(ParseJson(buffer.data(), failedLoad) && failedLoad.Get("ok") && !failedLoad.Get("ok")->AsBool(true),
+			"autotools does not report invalid preset as success");
+		Check(g_trackRevision == revision && g_tracks.size() == trackCount, "failed preset load preserves current tracks");
+		g_presetDir = previousDir;
+	}
+
+	void TestTransportPreview()
+	{
+		const auto originalTransport = g_transport;
+		const auto originalPreview = g_previewTime;
+		const auto originalPreviewValid = g_previewValid;
+		const auto originalHasSample = g_hasTransportSample;
+		Transport sample;
+		sample.available = true;
+		sample.playing = true;
+		sample.state = "playing";
+		sample.time = 12.0;
+		AcceptTransportSampleLocked(sample);
+		sample.playing = false;
+		sample.state = "paused";
+		sample.time = 12.25;
+		AcceptTransportSampleLocked(sample);
+		Check(CurrentApplyTimeLocked() == 12.25, "pause uses latest transport time");
+		g_previewTime = 9.0;
+		g_previewValid = true;
+		AcceptTransportSampleLocked(sample);
+		Check(CurrentApplyTimeLocked() == 9.0, "unchanged pause preserves manual preview");
+		sample.time = 41.0;
+		AcceptTransportSampleLocked(sample);
+		Check(CurrentApplyTimeLocked() == 41.0, "paused seek reclaims preview time");
+		g_transport.available = false;
+		Check(CurrentApplyTimeLocked() == 41.0, "transport loss holds last sample");
+		sample.state = "stopped";
+		sample.time = 0.0;
+		AcceptTransportSampleLocked(sample);
+		Check(CurrentApplyTimeLocked() == 0.0, "stop returns to transport start");
+		g_transport = originalTransport;
+		g_previewTime = originalPreview;
+		g_previewValid = originalPreviewValid;
+		g_hasTransportSample = originalHasSample;
+	}
+
+	void TestLegacyClockFallback()
+	{
+		struct Fixture { const char* response; bool nativeAvailable; } fixture{
+			R"({"ok":true,"result":{"player":{"state":"paused","time":12.25}}})", true };
+		GakuHostApi host{};
+		host.hostContext = &fixture;
+		host.queryService = [](void* context, const char* name, uint32_t, uint32_t size, void* output) -> GakuStatus {
+			if (std::strcmp(name, GAKU_SERVICE_MOTION_CLOCK) == 0 && size == sizeof(GakuMotionClockServiceV1))
+			{
+				auto& clock = *static_cast<GakuMotionClockServiceV1*>(output);
+				clock.abiVersion = GAKU_MOTION_CLOCK_VERSION;
+				clock.structSize = sizeof(clock);
+				clock.context = context;
+				clock.getSnapshot = [](void* ctx, GakuMotionClockSnapshotV1* snapshot) -> GakuStatus {
+					if (!static_cast<Fixture*>(ctx)->nativeAvailable) return GAKU_E_UNAVAILABLE;
+					snapshot->abiVersion = GAKU_MOTION_CLOCK_VERSION;
+					snapshot->structSize = sizeof(*snapshot);
+					snapshot->playbackState = 1;
+					snapshot->currentTimeSeconds = 12;
+					return GAKU_OK;
+				};
+				return GAKU_OK;
+			}
+			if (std::strcmp(name, "gakumotion.web-panel/v1") != 0 || size != sizeof(GakuWebPanelServiceV1))
+				return GAKU_E_UNAVAILABLE;
+			auto& panel = *static_cast<GakuWebPanelServiceV1*>(output);
+			panel.context = context;
+			panel.handleMessage = [](void* ctx, const char*, uint32_t capacity, char* out, uint32_t* required) -> GakuStatus {
+				const char* response = static_cast<Fixture*>(ctx)->response;
+				if (!response) return GAKU_E_UNAVAILABLE;
+				return ToolWriteJson(response, capacity, out, required);
+			};
+			return GAKU_OK;
+		};
+		const auto* previousHost = g_host;
+		g_host = &host;
+		PollTransport();
+		Check(g_transport.nativeClock && g_transport.playing && CurrentApplyTimeLocked() == 12, "native clock is preferred");
+		g_lastTransportPoll = std::chrono::steady_clock::now();
+		fixture.nativeAvailable = false;
+		PollTransport();
+		Check(g_transport.available && !g_transport.nativeClock && !g_transport.playing &&
+			CurrentApplyTimeLocked() == 12.25, "native loss immediately falls back to paused Web clock");
+		fixture.response = R"({"ok":true,"result":{"player":{"state":"paused","time":4}}})";
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(CurrentApplyTimeLocked() == 4, "Web fallback follows paused seek");
+		fixture.response = R"({"ok":true,"result":{"player":{"time":7.75,"duration":40,"speed":0.5}}})";
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(!g_transport.available && !g_transport.playing && CurrentApplyTimeLocked() == 4,
+			"Web fallback without state retains the last valid paused time");
+		fixture.response = R"({"ok":true,"result":{"player":{"state":"playing","time":"7.75"}}})";
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(!g_transport.available && !g_transport.playing && CurrentApplyTimeLocked() == 4,
+			"Web fallback rejects string timestamps without jumping to zero");
+		fixture.response = R"({"ok":true,"result":{"player":{"state":"stopped","time":2.5}}})";
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(!g_transport.playing && CurrentApplyTimeLocked() == 2.5, "Web fallback honors stopped transport time");
+		fixture.response = R"({"ok":true,"result":{"player":{"state":"playing","time":3,"duration":40,"speed":1}}})";
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(g_transport.playing && CurrentApplyTimeLocked() == 3,
+			"Web fallback advances when an explicit playing state is available");
+		fixture.response = nullptr;
+		g_lastTransportPoll = {};
+		PollTransport();
+		Check(!g_transport.available && !g_transport.playing && CurrentApplyTimeLocked() == 3,
+			"Web disconnect holds the last valid playing sample");
+		g_host = previousHost;
+		g_motionPanel = {};
+		g_transport = {};
+		g_hasTransportSample = false;
+		g_previewValid = false;
+		g_lastTransportPoll = {};
 	}
 
 	void TestMotionResponse()
@@ -842,12 +1470,203 @@ int main()
 	TestTracksJsonRoundTrip();
 	TestNames();
 	TestMotionResponse();
+	TestTransportPreview();
+	TestLegacyClockFallback();
+	GakuMotionClockSnapshotV1 clock{};
+	clock.abiVersion = GAKU_MOTION_CLOCK_VERSION;
+	clock.structSize = sizeof(clock);
+	clock.playbackState = 1;
+	clock.currentTimeSeconds = 12.5;
+	clock.timelineDurationSeconds = 32;
+	clock.playbackSpeed = 0.5f;
+	Transport decoded;
+	Check(DecodeMotionClock(clock, decoded) && decoded.nativeClock && decoded.playing &&
+		decoded.time == 12.5 && decoded.duration == 32 && decoded.speed == 0.5, "native clock reads half-speed playback");
+	clock.playbackState = 2;
+	Check(DecodeMotionClock(clock, decoded) && !decoded.playing && decoded.state == "paused", "native clock retains pause state");
+	clock.structSize = 0;
+	Check(!DecodeMotionClock(clock, decoded), "native clock rejects incompatible snapshot layout");
 	TestPanelProtocol();
 	TestPresets();
 	TestCreateProtocol();
+	{
+		constexpr int reused = 10421;
+		constexpr int other = 10422;
+		g_snapshots[reused].valid = true;
+		g_appliedStatic[reused] = {};
+		g_appliedPose[reused] = {};
+		g_rigOffsets[reused] = {1, 2, 3};
+		g_snapshots[other].valid = true;
+		InvalidateCreatedLightStateLocked(reused, true);
+		Check(!g_snapshots.count(reused) && !g_appliedStatic.count(reused) && !g_appliedPose.count(reused) &&
+			g_rigOffsets.count(reused) && g_snapshots.count(other), "relative reuse clears old state and keeps its new offset");
+		InvalidateCreatedLightStateLocked(reused, false);
+		Check(!g_rigOffsets.count(reused), "absolute reuse removes stale relative offset");
+		g_snapshots.erase(other);
+	}
+	Check(ResolveCreateIntensity(0.0f) == 0.0f, "dark preset light starts at zero intensity");
+	Check(ResolveCreateIntensity(0.005f) == 0.005f, "dim preset light keeps its requested intensity");
+	Check(ResolveCreateIntensity(-1.0f) == 0.0f && ResolveCreateIntensity(std::nanf("")) == 0.0f,
+		"invalid creation intensity falls back to dark");
 	TestCameraProtocol();
 	TestMarkersActorProtocol();
 	TestActorMulti();
+	TestActorNames();
+	TestTrackBinding();
+	{
+		SrmAssetApiV1 api{ kSrmAssetApiVersion, sizeof(SrmAssetApiV1),
+			[](const char*, const char*) -> void* { return nullptr; }, nullptr };
+		Check(IsCompatibleSrmAssetApi(api), "accept SRM v1 with optional release omitted");
+		api.size = sizeof(uint32_t) * 2;
+		Check(!IsCompatibleSrmAssetApi(api), "reject truncated SRM service table");
+		api.size = sizeof(SrmAssetApiV1);
+		api.version = kSrmAssetApiVersion + 1;
+		Check(!IsCompatibleSrmAssetApi(api), "reject incompatible SRM service version");
+	}
+	{
+		// These placeholders stand in for objects unloaded by a scene transition.
+		int renderer = 0, original = 0, replacement = 0;
+		g_mmdSwapped.push_back({ &renderer, &original, &replacement });
+		g_mmdSceneHandle = 42;
+		g_mmdBundleShader = &replacement;
+		g_mmdMaterialsOn.store(true);
+		g_mmdMaterialsRequested.store(true);
+		ClearMmdMaterialsOnSceneChange();
+		char response[512]{};
+		uint32_t needed = 0;
+		Json result;
+		Check(ToolMmdMaterials(nullptr, R"({"enabled":true})", sizeof(response), response, &needed) == GAKU_OK &&
+			ParseJson(response, result) && result.Get("ok") && !result.Get("ok")->AsBool(true) &&
+			result.Get("error") && result.Get("error")->Str().find("未启用") != std::string::npos,
+			"AutoTools reports the disabled MMD experimental flag");
+		Check(g_mmdSwapped.empty() && g_mmdSceneHandle == 0 && !g_mmdBundleShader,
+			"scene change drops cached MMD renderer and shader references");
+		Check(!g_mmdMaterialsOn.load() && !g_mmdMaterialsRequested.load(),
+			"scene change disables MMD state and pending application");
+	}
+	{
+		const auto oldLights = std::move(g_lights);
+		const auto oldCreated = std::move(g_createdIds);
+		const auto oldDimmed = std::move(g_sceneDimmed);
+		bool on = true, off = false, pluginOn = true;
+		LightInfo native;
+		native.id = 101;
+		native.component = native.transform = &on;
+		native.enabled = true;
+		native.intensity = 1.5f;
+		LightInfo inactive = native;
+		inactive.id = 102;
+		inactive.component = inactive.transform = &off;
+		inactive.enabled = false;
+		inactive.intensity = 10;
+		LightInfo plugin = native;
+		plugin.id = 103;
+		plugin.component = plugin.transform = &pluginOn;
+		plugin.intensity = 20;
+		g_lights = {native, inactive, plugin};
+		g_createdIds = {plugin.id};
+		g_sceneDimmed.clear();
+		const auto oldApi = g_api;
+		g_api.methods.aliveCheck = nullptr;
+		g_api.methods.behaviourGetEnabled = &off;
+		g_api.methods.behaviourSetEnabled = &on;
+		g_api.unbox = [](void* obj) -> void* { return obj; };
+		g_api.invoke = [](void*, void* obj, void** args, void**) -> void* {
+			if (args) *static_cast<bool*>(obj) = *static_cast<bool*>(args[0]);
+			return obj;
+		};
+		Check(Near(SampleNativeLightIntensityLocked(), 1.5f), "fill ignores originally disabled and plugin lights");
+		Check(SetSceneLightsEnabledLocked(false) == 1 && !on && !off && pluginOn && g_sceneDimmed.size() == 1,
+			"scene override records only the native light it disabled");
+		Check(Near(SampleNativeLightIntensityLocked(), 1.5f), "scene override preserves native fill baseline");
+		Check(SetSceneLightsEnabledLocked(false, true) == 0, "override skips native lights that are still off");
+		on = true; // Unity can change a light without updating the plugin's cached state.
+		Check(!g_lights.front().enabled && SetSceneLightsEnabledLocked(false, true) == 1 && !on &&
+			!off && pluginOn && g_sceneDimmed.size() == 1,
+			"override re-disables a tracked light that Unity reopened behind the cache");
+		Check(SetSceneLightsEnabledLocked(true) == 1 && on && !off && pluginOn && g_sceneDimmed.empty(),
+			"scene restore does not enable originally disabled lights");
+		g_api = oldApi;
+		g_lights = oldLights;
+		g_createdIds = oldCreated;
+		g_sceneDimmed = oldDimmed;
+	}
+	{
+		const auto oldApi = g_api;
+		const bool hadScene = g_hasActiveSceneHandle;
+		const int oldScene = g_lastActiveSceneHandle;
+		const int renders = g_renderFrameCount.load();
+		int sceneMethod = 0;
+		g_api.ready = true;
+		g_api.methods.sceneGetActive = &sceneMethod;
+		g_api.methods.sceneGetHandle = nullptr;
+		static int boxedScene[5]{};
+		g_api.invoke = [](void*, void*, void**, void**) -> void* { return boxedScene; };
+		g_hasActiveSceneHandle = true;
+		g_lastActiveSceneHandle = 17;
+		boxedScene[4] = 18;
+		RenderFrame(nullptr, 1);
+		Check(g_renderFrameCount.load() == renders, "render skips changed scene before Tick cleanup");
+		boxedScene[4] = 0;
+		RenderFrame(nullptr, 1);
+		Check(g_renderFrameCount.load() == renders, "render skips unavailable current scene");
+		const int oldTick = g_tickCount;
+		const auto oldThread = g_unityThreadId.load();
+		auto oldDeletes = std::move(g_deleteQueue);
+		g_deleteQueue = { 123 };
+		Tick(nullptr, 0.016f);
+		Check(g_deleteQueue == std::vector<int>{123} && g_lastActiveSceneHandle == 17,
+			"Tick preserves pending work while the scene handle is unavailable");
+		g_deleteQueue = std::move(oldDeletes);
+		g_tickCount = oldTick;
+		g_unityThreadId.store(oldThread);
+		g_hasActiveSceneHandle = hadScene;
+		g_lastActiveSceneHandle = oldScene;
+		g_api = oldApi;
+	}
+	{
+		auto lights = std::move(g_lights);
+		auto retired = std::move(g_retiredLightHandles);
+		auto deferred = std::move(g_deferredCreates);
+		const auto oldApi = g_api;
+		static std::vector<uint32_t> freed;
+		static int objectCalls = 0;
+		g_api.gchandleFree = [](uint32_t id) { freed.push_back(id); };
+		g_api.invoke = [](void*, void*, void**, void**) -> void* { ++objectCalls; return nullptr; };
+		int object = 0;
+		g_api.methods.aliveCheck = &object;
+		LightInfo light;
+		light.component = light.transform = &object;
+		light.componentHandle = 11;
+		light.transformHandle = 12;
+		light.beamHandle = 13;
+		light.beamRendererHandle = 14;
+		light.beamMaterialHandle = 15;
+		g_lights = {light};
+		g_retiredLightHandles = {{ &object, &object, 16, 17, g_tickCount + 2 }};
+		g_deferredCreates.resize(1);
+		ClearSceneLightReferencesLocked();
+		ClearSceneLightReferencesLocked();
+		Check(freed == std::vector<uint32_t>{11, 12, 13, 14, 15, 16, 17} && objectCalls == 0,
+			"scene cleanup releases each handle once without consulting Unity objects");
+		Check(g_lights.empty() && g_retiredLightHandles.empty() && g_deferredCreates.empty(),
+			"scene cleanup drops active lights, retired references and deferred requests");
+		g_api = oldApi;
+		g_lights = std::move(lights);
+		g_retiredLightHandles = std::move(retired);
+		g_deferredCreates = std::move(deferred);
+	}
+	Check(Near(ActorAdaptiveTarget(0.0f), 1.8f), "dark scene fill target");
+	Check(Near(ActorAdaptiveTarget(1.9999f), ActorAdaptiveTarget(2.0f)), "fill target continuous at bright scene threshold");
+	const float risingFill = SmoothActorAdaptive(1.0f, 1.8f, 33);
+	Check(risingFill > 1.0f && risingFill < 1.8f, "fill rises without jumping to target");
+	Check(Near(SmoothActorAdaptive(0.9f, 1.8f, 10000), SmoothActorAdaptive(0.9f, 1.8f, 100)),
+		"fill limits the first step after a long frame gap");
+	Check(Near(SmoothActorAdaptive(SmoothActorAdaptive(1.8f, 0.9f, 33), 0.9f, 33),
+		SmoothActorAdaptive(1.8f, 0.9f, 66)), "fill transition independent of frame subdivision");
+	Check(Near(ActorAdditiveWithFill(0.5f, 0.4f, 1.25f), 1.0f) &&
+		Near(ActorAdditiveWithFill(1.5f, 0.4f, 1.25f), 2.0f), "fill preserves native baseline differences");
+	Check(Near(ActorAdditiveWithFill(3.7f, 1.0f, 1.8f), 4.0f), "actor fill respects additive limit");
 	TestKeyboardProtocol();
 	TestSosPreset();
 	TestAutoTools();
