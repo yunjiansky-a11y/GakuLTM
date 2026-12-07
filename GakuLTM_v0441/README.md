@@ -1,18 +1,12 @@
-# GakuLTM v0.9.44.1 source hotfix
+# GakuLTM 灯光台（v0.9.95）
 
-This package contains source changes only; it is not a prebuilt DLL.
+《学园偶像大师》PC 版的独立 GakuLoader 插件：把 Live 场景里的灯光加入灯组，按 **GakuMotion 的播放时间**打关键帧，让灯像现场灯光师一样跟着节奏改变朝向、位置和开关；并支持与 Blender 双向互换灯光预设。
 
-- Reset moves Track GCHandles to the main-thread retirement queue; it no longer frees them from the panel thread.
-- Reset/Shutdown disable and retain plugin-created lights instead of calling `Object.Destroy`.
-- See `docs/FIX_AUDIT_v0.9.44.md` for the behavior change, trade-offs, and validation limits.
-# GakuLTM v0.9.44 source hotfix\n\nThis package contains source changes only; it is not a prebuilt DLL. See `docs/FIX_AUDIT_v0.9.44.md` for validation limits.\n\n# GakuLTM 灯光台
+- **本版说明与使用手册**：[`RELEASE_NOTES_v0.9.95.md`](RELEASE_NOTES_v0.9.95.md) —— 含自动打轴流程、Blender 互换命令与限制。
+- **开发验证记录**：[`docs/BLENDER_WIP.md`](docs/BLENDER_WIP.md)。
+- 安装：`GakuLTM.dll` 与 `GakuLTM.UI\` 放入 `GakuLoader\plugins\`，完全退出游戏后重开，按 `F1` 选择「GakuLTM 灯光台」。
 
-> **发布状态（2026-11-28）**：对外发布分两条轨道——
-> **v0.8.2-photo**（古早测试版，仅供参考；仅偶像摄影可用，亮度× 建议 50 起步并调高强度观看，观察前先隐藏多余模型与光影）
-> 与 **v0.9.38-wip**（最新进度；Live 仍在调试，可能卡死/崩溃）。
-> 面向用户的安装与使用说明见 [`repo/GakuLTM/README.md`](repo/GakuLTM/README.md)。
-
-《学园偶像大师》PC 版的独立 GakuLoader 插件：把 Live 场景里的灯光加入灯组，按 **GakuMotion 的播放时间**打关键帧，让灯像现场灯光师一样跟着节奏改变朝向、位置和开关。
+> 下文「功能」「安装」「灯光师工作流」等章节为长期说明；版本差异以发布说明为准。
 
 - 与 GakuMotion 联动：读取 `gakumotion.web-panel/v1` 的 `state.get`（`player.state` / `player.time` / `player.duration`）
 - 与 GakuSRM 互不影响：独立 DLL、独立面板，`F1` 里切换

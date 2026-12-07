@@ -82,5 +82,15 @@ ui = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
 html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
 check("actor-multi" in html and "lighting.actorMulti" in ui,
       "web panel exposes the multi-actor toggle")
+check("pointerdown" in ui and "setPointerCapture" in ui and "pointerup" in ui,
+      "timeline drag uses pointer events with capture")
+check("state.dragging) {" in ui and "tracksStale" in ui,
+      "track polling is deferred while a key is being dragged")
+check("uniqueKeyTime" in ui and "redrawTimelineSoon" in ui,
+      "dragged keys are redrawn immediately and cannot land on an existing key time")
+check("element.addEventListener('mousedown'" not in ui,
+      "legacy mouse-only drag handlers are gone")
+check("actorRigLabel" in ui and "actor.character" in ui,
+      "multi-actor cards label each actor by its own name, not the global selection")
 
 print("All GakuLTM preset regression checks passed.")
