@@ -1,140 +1,207 @@
 # GakuLTM 灯光台
 
-《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。
+《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。在**偶像摄影（摄影棚）**和 **Live 场景**里放置、编排灯光，按 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴自动变化，并能与 Blender 双向互换灯光预设。
 
-用于在**偶像摄影（摄影棚）**和 **Live 场景**中放置、编排灯光，加载/保存预设，并跟随
-[GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴联动变化。
-
-> **当前唯一推荐版本：`v0.9.84-wip`**（见 [Releases](../../releases)）
+> **当前版本：`v0.9.95`** → [Releases](../../releases)
 >
-> - 面板「附加光」生效，人物亮度随数值明显变化
-> - 头发 / 面部光影接近原生，近景无明显色块
-> - **不含光柱**（实验功能，见下方归档说明）
+> - **自动打轴**：跟随 GakuMotion 时间轴打关键帧，拖动菱形实时跟手
+> - **多人 Live**：按角色显示真实姓名，每人主光/轮廓光可独立开关与调光
+> - **Blender 互换**：点光/聚光预设可双向导入导出
+> - 详细说明：[`releases/v0.9.95/RELEASE_NOTES.md`](releases/v0.9.95/RELEASE_NOTES.md)
+> - 旧版本（`v0.8.2-photo`、`v0.9.84-wip` 等）仅作归档
 
 ---
 
-## 功能
+## 安装
 
-- **自定义灯光**：摄影棚里创建 / 克隆灯光，调节颜色、强度、范围、角度
-- **预设系统**：一键载入整套灯位与关键帧动画，支持自己保存预设
-- **跟随时间轴**：读取 GakuMotion 的 GakuMotion 时间轴（`gkclip` / `gkcamera`）时间码，
-  让灯光按段落、按节拍变化（见下方「与 GakuMotion 联动」）
-- **人物附加光**：让预设灯光补到人物身上，强度和色调可调
-- **场景灯接管 / 压暗环境光**：控制原有舞台灯，避免原生光照盖过自建灯
-- **键盘控制 / 试亮**：快速调整与预览
-- 摄影棚与 Live 使用不同的灯光模式，Live 下不会克隆舞台光束导致过曝
+准备：
+
+- Windows 10/11 + 游戏 PC 版
+- **GakuLoader v1.1.0 或更新**（需要 `*.web-panel/v1` 面板接口）
+- WebView2 Evergreen Runtime
+- GakuMotion 可选：不装也能手动拖播放头打点，只是不会自动走时间
+
+步骤：
+
+1. 完全退出游戏。
+2. 从 [Releases](../../releases) 下载 `GakuLTM-v0.9.95.zip`。
+3. 解压，把 `GakuLTM.dll` 和 `GakuLTM.UI/` 放进 `<游戏目录>\GakuLoader\plugins\`。
+4. 启动游戏，按 `F1` 选择 **GakuLTM 灯光台**。
+
+```
+GakuLoader\plugins\
+├─ GakuLTM.dll
+├─ GakuLTM.UI\        (index.html / style.css / app.js)
+└─ GakuLTM\presets\   (自动创建，预设放这里)
+```
 
 ---
 
 ## 快速开始
 
-1. 退出游戏。
-2. 到 **[Releases](../../releases)** 下载 `GakuLTM_v0.9.84-wip.zip`。
-3. 解压，把 `GakuLTM.dll`、`GakuLTM.UI/`、`presets/` 复制到：
-   ```
-   <游戏目录>\GakuLoader\plugins\
-   ```
-4. 启动游戏，进入 **偶像摄影（摄影棚）**。
-5. 打开 GakuLTM 面板 → **重新扫描** → 预设 → 载入 `SOS_studio.json`。
-
-依赖：**GakuLoader v1+**、**WebView2 Evergreen Runtime**。
+1. 进入已加载歌曲的 Live 场景，等 GakuMotion 面板出现时间（没有 GakuMotion 也可跳过）。
+2. 打开面板，等左侧扫描出场景灯光。
+3. 把要控制的灯「加入」灯组；场景里没有合适的灯时用「＋ 新建灯光」复制一盏场景灯当模板。
+4. 打开顶部 **跟随时间轴**。
+5. 摆好灯 → **在播放头打点**；继续挪灯、改色、改亮度，再打下一个点。
+6. 满意后「预设 → 保存」，下次同一场景直接载入。
 
 ---
 
-## 与 GakuMotion 联动
+## 自动打轴
 
-[GakuMotion](https://github.com/crested-ezios/GakuMotion) 是运行在 GakuLoader 上的
-演出/编舞插件，负责在游戏里播放自定义歌曲与运镜。GakuLTM 读取它的时间轴状态，
-让灯光和运镜同步：
+### 时钟
 
-- 时间轴由 GakuMotion 驱动（播放 / 暂停 / 跳转），GakuLTM 跟随同一时间码
-- 灯光预设里的关键帧轨道（`tracks`）按时间轴求值，实现扫光、呼吸、颜色渐变等
-- 自定义曲目放在 GakuMotion 的 motions 目录（`info.json` / `song.wav` / `motion.gkclip` / `camera.gkcamera`）
-- 想让灯光跟着某首歌的节拍走，可以按曲目的 BPM / 拍点烘焙关键帧（见 `tools/` 下的脚本说明）
+- 优先读 GakuMotion 原生时钟 `gakumotion.clock/v1`；读不到时回退 `gakumotion.web-panel/v1`（约 400 ms 一次）。
+- 播放中灯光严格跟随 `player.time`；暂停定格；跳转或循环立即对齐。
+- 手动预览：不依赖 GakuMotion，拖播放头即预览，打点照常。
 
-> GakuMotion 与本插件是相互独立的插件，可以只用 GakuLTM 手动打光，也可以配合 GakuMotion 做整场演出灯光。
+### 打点
+
+| 方式 | 用途 |
+| --- | --- |
+| 在播放头打点 | 先摆好灯再记录，连续打点形成节奏 |
+| 抓当前值 | 用「此刻场景里灯的真实姿态」覆盖选中的关键帧 |
+| 双击轨道空白 | 在指定时间直接插入一个点 |
+
+关键帧包含 **开关 / 位置 XYZ / 朝向 XYZ / 颜色 / 亮度**；位置、颜色、亮度线性插值，旋转用四元数球面插值。
+
+### 时间轴操作
+
+| 操作 | 效果 |
+| --- | --- |
+| 拖标尺 / 轨道空白 | 移动播放头并实时预览 |
+| 拖菱形 | 改关键帧时间（实时跟手，松手写入） |
+| 右键菱形 | 删除关键帧 |
+| Ctrl + 滚轮 | 横向缩放；普通滚轮横向滚动 |
+| 下方编辑器 | 精确改时间、开关、位置、朝向、颜色、亮度 |
+
+拖动期间有两层保护：轨道轮询延后，回包不会替换正在编辑的内容；新时间自动避让同时间戳的既有键（同一时间戳只保留最后一条，否则会静默丢帧）。
+
+### 批量与自动化
+
+- **预设**：整组灯 + 关键帧存成 `GakuLTM\presets\*.json`，可复用、可进版本库。
+- **AutoTools**（`http://127.0.0.1:17170/call`）：
+  `gakultm.preset_load`、`gakultm.preset_save`、`gakultm.preview`、`gakultm.tracks_state`、
+  `gakultm.actor_rig_state`、`gakultm.actor_rig_control`、`gakultm.state`。
+- **AI 生成时间轴**：`tools/ai_lighting/` 下 `analyze_music.py`（BPM/拍点/段落）→
+  `generate_lighting.py`（每拍关键帧 + 配色 + 扫光）→ `apply_lighting.py`（安装并载入），
+  详见 [`docs/AI_LIGHTING.md`](docs/AI_LIGHTING.md)。
+
+预设约束：最多 64 轨、每轨 4096 个关键帧、文件 ≤ 4 MiB；载入按当前灯位上限检查，超限**整份拒绝**且不破坏已有灯光状态。
 
 ---
 
-## AI 自动生成灯光时间轴
+## 与 Blender 互换
 
-配合 **GakuAutoTools MCP**，AI 可以自动完成「分析 GakuMotion 曲目音频 → 生成灯光时间轴 → 载入游戏」：
+`GakuLTM_v0441/blender_route/` 提供导入/导出脚本，支持**点光 / 聚光**、固定灯位与锥角，以及旋转、颜色、强度、开关动画。
 
-- 复用 `tools/ai_lighting/` 下的脚本：`analyze_music.py`（BPM/拍点/能量/段落）、`generate_lighting.py`（每拍关键帧 + 段落配色 + 扫光）、`apply_lighting.py`（安装并载入）
-- 一键流程：`python run_pipeline.py --motion SOS --style cyber --name AI_SOS_stage --apply`
-- MCP 工具（GakuAutoTools `gaku_mcp_server.py`）：`gaku_gakultm_scan`、`gaku_gakultm_preset_load`、`gaku_gakultm_state`、`gaku_capture_window` 等
-- 详细流程与 MCP 配置见 [docs/AI_LIGHTING.md](docs/AI_LIGHTING.md)
+导入游戏预设到 Blender：
 
-> 已实测：AI 生成预设可在游戏内载入并按时间轴变化；`gakultm.state` 可读取 GakuMotion 播放时间。
-> `motion.*` MCP 工具需要带 GakuAutoTools Adapter 的 GakuMotion 构建（v0.2.0-rc.1+）。
+```powershell
+blender.exe -b --factory-startup --python-exit-code 1 `
+  -P GakuLTM_v0441/blender_route/sos_ltm_exchange.py -- import `
+  --preset "GakuLoader\plugins\GakuLTM\presets\MySong.json" --out "D:\work\MySong.blend"
+```
+
+导出回游戏：
+
+```powershell
+# 已导入并标记的灯组
+blender.exe -b --factory-startup --python-exit-code 1 `
+  -P GakuLTM_v0441/blender_route/sos_ltm_exchange.py -- export --out "D:\work\MySong.json"
+
+# 普通工程里选中的自建点光/聚光
+blender.exe -b --factory-startup --python-exit-code 1 `
+  -P GakuLTM_v0441/blender_route/sos_ltm_exchange.py -- export --selected --out "D:\work\MySong.json"
+```
+
+把 JSON 放进 `GakuLoader\plugins\GakuLTM\presets\`，再从面板「预设」载入。
+
+边界条件：
+
+- 灯组最多 **32 盏**（与游戏自建灯硬上限一致）；游戏默认灯位预算 24，载入仍按当前预算检查。
+- 灯具位置与锥角在同一预设内必须**静态**；动画只支持旋转、颜色、强度、开关。
+- 不支持绝对世界坐标关键帧（需要场景相关原点换算）。
+- 超过 4096 关键帧或 4 MiB 会直接报错并保留原文件。
+- 同一时间戳的重复关键帧，游戏与 Blender 统一保留**最后一条**。
+
+自检：`blender.exe -b --factory-startup --python-exit-code 1 -P GakuLTM_v0441/blender_route/check_generic_exchange.py`
 
 ---
 
-## 预设一览（v0.9.84）
+## 人物打光与多人 Live
+
+- **人物打光**：接管人物光照 Volume 的附加光强度，让场景灯与自建灯叠加到人物身上；关闭即恢复原生打光。
+- **多人独立补光**：给每个识别到的角色各配一套 Key/Rim 灯（最多 4 人），卡片显示真实姓名与编号（如「花海咲季 · #5」）。
+  - 身份用 Unity 实例 ID 对齐 GakuMotion 的 `actorInstanceId`，姓名取同一处 `displayName`；解析不到显示「未知角色 · #N」。
+  - 每人的主光、轮廓光可分别开关与调光（0–20），互不影响；被关掉的灯仍归原角色，不会被当成空闲灯位复用。
+  - 角色退场需连续 1.5 秒收不到回调才释放其灯组，避免漏帧误删。
+
+> 为什么灯不照人物：学偶人物不是靠 Unity 实时灯照亮的，而是 Volume 上的 `VL.Rendering.VLActorParameter`（toon 光照）。新建 Spot/Point 默认只照舞台与道具，必须在面板里开启「人物打光」才会叠加到人物。
+
+---
+
+## 灯轨找不到灯时
+
+面板会直接写原因：`等待创建该灯` / `当前场景没有该灯` / `同名灯不唯一，未自动绑定` / `灯位已满，无法创建`。
+
+绑定优先按完整路径匹配，只在同名候选唯一时回退到名称；晚出现的灯会在后续帧自动重绑，不需要手动重新扫描；**关键帧始终保留**。
+
+---
+
+## 预设
 
 | 文件 | 用途 |
 | --- | --- |
-| `SOS_studio.json` | 摄影棚推荐预设（8 灯 + 人物附加光） |
-| `SOS_live.json` | Live 推荐预设（干净自建灯模式） |
-| `SOS_stage.json` | 舞台灯位版本（10 灯） |
+| `SOS_studio.json` | 摄影棚示例（8 灯 + 人物附加光） |
+| `SOS_live.json` | Live 示例（干净自建灯模式） |
+| `SOS_stage.json` | 舞台灯位示例（10 灯） |
 | `SOS_studio_legacy.json` | 旧格式兼容 |
 
-预设放在 `<游戏目录>\GakuLoader\plugins\GakuLTM\presets\`，也可以自己保存 / 编辑 JSON。
+预设是可读 JSON（`rig` 定义灯具，`tracks` 定义关键帧），可以直接手改或脚本生成。
 
 ---
 
-## 面板说明
+## 构建（开发者）
 
-| 控件 | 作用 |
-| --- | --- |
-| 重新扫描 | 扫描场景现有灯光，作为克隆 / 参考模板 |
-| 显示灯位 | 显示灯位标记，方便摆灯 |
-| 接管场景灯 | 接管游戏原有灯光 |
-| 压暗环境光 | 降低环境光，让自建灯更明显 |
-| 人物打光 | 开关人物附加光，调节强度 / 轮廓光 |
-| 预设 | 载入 / 保存 / 删除预设 |
-| 亮度× | 全局亮度倍率 |
-| 试亮 | 临时点亮选中灯，便于观察 |
+```powershell
+# 编译 DLL + 面板资源，并跑原生离线检查
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 
----
+# 安装到插件目录
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -PluginsDir "E:\学偶\gakumas\GakuLoader\plugins"
+```
 
-## 版本说明
+- 编译器：Zig（`build.ps1 -Zig <path>`）或 MinGW g++
+- 离线检查：`build.ps1 -Test`（当前 373 项）；面板源码断言 `python tests/preset_regression.py`
+- 发布：`publish.ps1 -Version vX.Y.Z -Zip <zip>`（需先 `gh auth login`）
 
-| Release | 定位 |
-| --- | --- |
-| **`v0.9.84-wip`** | **最新可用版（推荐，唯一）** |
-| `v0.9.74-beams-wip` | 光柱实验版（归档，不推荐日常使用） |
-| `v0.9.58-wip` / `v0.9.55-wip` / `v0.9.54-wip` / `v0.9.53-wip` | 历史版本（归档） |
-| `v0.9.38-wip` / `v0.8.2-photo` | 古早版本（仅供参考） |
+仓库结构：
 
-> 0.9.75 ~ 0.9.83 之间的过渡版本均已撤销，请勿使用。
-
-各版本详细更新说明见 [`releases/`](releases/) 目录，或对应 Release 页面。
-
----
-
-## 光柱（实验功能，未包含在可用版）
-
-光柱做了多轮尝试（圆柱 + 加法材质、渲染帧更新、按节拍烘焙旋转），但观感仍未达到
-Live 原生体积光水平，且存在颜色串染问题，因此：
-
-- **不包含在 v0.9.84-wip 中**（预设不创建光柱、面板无光柱控件）
-- 实验代码与实验预设归档在 `v0.9.74-beams-wip`，仅供研究参考
+```
+GakuLTM_v0441/     插件源码、面板、测试、Blender 脚本、开发记录
+releases/          各版本的发布说明
+docs/              使用与开发文档
+tools/             辅助脚本（AI 灯光生成、打包等）
+publish.ps1        一键发布
+```
 
 ---
 
 ## 已知问题
 
-- Live 场景仍在持续调试，极端场景下可能出现灯光数量 / 曝光差异
-- 光柱功能为实验性，暂无可用版本
-- 面板显示旧界面时，关闭面板再打开即可加载新 UI
+- **MMD 材质接管默认停用**：本构建下 IL2CPP 侧加载外部 AssetBundle 会崩溃，面板入口已隐藏，代码保留。
+- **同名灯**：部分 Live 舞台存在同名原生灯，轨道会报「同名灯不唯一」，需人工确认后再绑定。
+- **面板鼠标交互**（滑杆、菱形拖拽）未纳入自动化测试，实机体验请以手感为准。
+- **热重载**：替换 DLL 后必须完全退出游戏再启动。
 
----
+### 游戏卡死 / 面板打不开
 
-## 仓库与 Release 的分工
-
-- **仓库（本页）**：README、LICENSE、各版本发布说明（`releases/`）、脚本工具等文本内容
-- **Release 附件**：完整 zip（DLL + UI + 预设），二进制文件不进 git
+1. 任务管理器结束 `gakumas.exe`。
+2. 把 `GakuLoader\plugins\GakuLTM.dll` 改名（如 `GakuLTM.dll.off`）后重启，确认游戏正常。
+3. 恢复 DLL，重新进游戏后**先只开一个功能**排查（如「显示灯位」→「人物打光」）。
+4. 日志在 `GakuLoader\plugins\GakuLTM.log`，含 `actor multi:`、`created light`、`track <状态> name=…` 等记录。
 
 ---
 
@@ -144,7 +211,5 @@ Live 原生体积光水平，且存在颜色串染问题，因此：
 - 仅供离线 / 单人摄影使用；客户端修改可能违反游戏用户协议
 - 与 Bandai Namco、QualiArts 无关，不包含游戏本体资源
 - 按现状（AS IS）提供，不提供任何保证
-
----
 
 相关插件：[GakuMotion](https://github.com/crested-ezios/GakuMotion)（演出 / 编舞时间轴）
