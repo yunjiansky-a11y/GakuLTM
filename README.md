@@ -2,11 +2,36 @@
 
 《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。在**偶像摄影（摄影棚）**和 **Live 场景**里放置、编排灯光，按 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴自动变化，并能与 Blender 双向互换灯光预设。
 
-> **[月之龟角色追光测试版 · MoonAim](releases/moonaim-preview/)**  
-> 主光跟随角色，原生灯架分组扫光。附 SOS 和 266 秒两份预设。追光精度与帧率仍在测试中。  
-> [下载测试包](https://github.com/yunjiansky-a11y/GakuLTM/raw/main/releases/moonaim-preview/GakuLTM-MoonAim.zip) · [安装说明与测试范围](releases/moonaim-preview/README.md)
+## [v0.10.0-beta.1 · 灯光台 UI 重排与原生灯架联动](https://github.com/yunjiansky-a11y/GakuLTM/releases/tag/v0.10.0-beta.1)
 
-> **当前版本：`v0.9.95`** → [Releases](../../releases)
+[下载 Windows 完整插件](https://github.com/yunjiansky-a11y/GakuLTM/releases/download/v0.10.0-beta.1/GakuLTM-v0.10.0-beta.1-Windows.zip) · [源码与示例](releases/moonaim-preview/)
+
+这次更新把舞台灯光的操作集中到 **舞台、灯具、编排、播放** 四页。用 GakuStage 挂载舞台后，可以直接在 GakuLTM 接管原生灯、导入编排，再跟随 GakuMotion 播放。
+
+## 主要更新
+
+- **面板重排**　舞台页查看挂载和接管状态，灯具页选灯调光，编排页管理轨道，播放页控制时间轴和场景。常用的接管和释放操作放在一起。
+- **原生灯接管**　支持一键接管当前舞台开放的灯具、单灯控制和全部释放。面板列出的数量只统计可接管灯具，不代表场景里的所有发光对象。
+- **导入 JSON 并接管**　按当前舞台的灯具路径重新绑定实例，保留无关轨道。批量接管失败时尝试释放本次新增的灯具。合并后最多 256 条轨道。
+- **灯架联动**　GakuStage 提供舞台和灯位，GakuLTM 驱动灯光，GakuMotion 提供播放时间。月之龟舞台额外支持原生摇头灯与 PAR 体积光分组联动、角色追光和约 90° 水平扫光。
+- **渐变与性能**　调整关键帧插值和亮度变化，优先通过缓存的灯具 ID 定位光束。角色位置不可用时按预设转动。
+
+## 安装和使用
+
+1. 下载下方 Assets 中的 **GakuLTM-v0.10.0-beta.1-Windows.zip**。完全退出游戏，备份旧 DLL 和 UI 文件夹。
+2. 把压缩包里的 `GakuLTM.dll` 和整个 `GakuLTM.UI` 一起复制到 `GakuLoader/plugins/`。保留已有的用户预设。GakuStage 和 GakuMotion 需另行安装。
+3. 打开 GakuStage 挂载舞台，等待灯具就绪。打开 GakuLTM 的「舞台」页，选择「一键接管原生灯」。已有编排可直接在「编排」页选择「导入 JSON 并接管」。
+4. 开启时间轴跟随，在 GakuMotion 播放。换舞台前先停止播放并释放灯具。需要回退时，退出游戏并恢复备份。
+
+## 示例和已知限制
+
+`examples/moonaim/` 附带 SOS（131.8 秒）与长版（266.3 秒）两份示例，仅适配月之龟 `env_3d_live_hmsz001-00-noon`。其他舞台请使用各自的灯位编排。
+
+本次整合沿用 MoonAim 预览版中的 DLL 和面板，已安装该预览版的用户无需重复替换。已检查编译、导出符号、示例灯位匹配及压缩包完整性。角色追踪精度、帧率、换台稳定性仍待实机验证。
+
+---
+
+> **稳定版本：`v0.9.95`** → [Releases](../../releases)
 >
 > - **自动打轴**：跟随 GakuMotion 时间轴打关键帧，拖动菱形实时跟手
 > - **多人 Live**：按角色显示真实姓名，每人主光/轮廓光可独立开关与调光
