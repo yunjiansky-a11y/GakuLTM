@@ -2,6 +2,10 @@
 
 《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。在**偶像摄影（摄影棚）**和 **Live 场景**里放置、编排灯光，按 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴自动变化，并能与 Blender 双向互换灯光预设。
 
+> **[月之龟角色追光测试版 · MoonAim](releases/moonaim-preview/)**  
+> 主光跟随角色，原生灯架分组扫光。附 SOS 和 266 秒两份预设。追光精度与帧率仍在测试中。  
+> [下载测试包](https://github.com/yunjiansky-a11y/GakuLTM/raw/main/releases/moonaim-preview/GakuLTM-MoonAim.zip) · [安装说明与测试范围](releases/moonaim-preview/README.md)
+
 > **当前版本：`v0.9.95`** → [Releases](../../releases)
 >
 > - **自动打轴**：跟随 GakuMotion 时间轴打关键帧，拖动菱形实时跟手
