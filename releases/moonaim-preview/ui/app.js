@@ -259,6 +259,9 @@ function serializeTracks() {
 async function pollState() {
   try {
     const result = await request('lighting.state', {})
+    const label = document.querySelector('.brand-sub')
+    const versionLabel = result.version ? 'v' + result.version : '灯光台'
+    if (label && label.textContent !== versionLabel) label.textContent = versionLabel
     applyTransport(result)
     if (result.actorLighting?.multi && performance.now() - state.actorRigRefreshAt > 900) {
       state.actorRigRefreshAt = performance.now()

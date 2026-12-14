@@ -2,9 +2,9 @@
 
 《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。在**偶像摄影（摄影棚）**和 **Live 场景**里放置、编排灯光，按 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴自动变化，并能与 Blender 双向互换灯光预设。
 
-## [v0.10.0-beta.1 · 灯光台 UI 重排与原生灯架联动](https://github.com/yunjiansky-a11y/GakuLTM/releases/tag/v0.10.0-beta.1)
+## [v0.10.0-beta.2 · 灯光台 UI 重排与原生灯架联动](https://github.com/yunjiansky-a11y/GakuLTM/releases/tag/v0.10.0-beta.2)
 
-[下载 Windows 完整插件](https://github.com/yunjiansky-a11y/GakuLTM/releases/download/v0.10.0-beta.1/GakuLTM-v0.10.0-beta.1-Windows.zip) · [源码与示例](releases/moonaim-preview/)
+[下载 Windows 完整插件](https://github.com/yunjiansky-a11y/GakuLTM/releases/download/v0.10.0-beta.2/GakuLTM-v0.10.0-beta.2-Windows.zip) · [源码与示例](releases/moonaim-preview/)
 
 这次更新把舞台灯光的操作集中到 **舞台、灯具、编排、播放** 四页。用 GakuStage 挂载舞台后，可以直接在 GakuLTM 接管原生灯、导入编排，再跟随 GakuMotion 播放。
 
@@ -18,7 +18,7 @@
 
 ## 安装和使用
 
-1. 下载下方 Assets 中的 **GakuLTM-v0.10.0-beta.1-Windows.zip**。完全退出游戏，备份旧 DLL 和 UI 文件夹。
+1. 下载下方 Assets 中的 **GakuLTM-v0.10.0-beta.2-Windows.zip**。完全退出游戏，备份旧 DLL 和 UI 文件夹。
 2. 把压缩包里的 `GakuLTM.dll` 和整个 `GakuLTM.UI` 一起复制到 `GakuLoader/plugins/`。保留已有的用户预设。GakuStage 和 GakuMotion 需另行安装。
 3. 打开 GakuStage 挂载舞台，等待灯具就绪。打开 GakuLTM 的「舞台」页，选择「一键接管原生灯」。已有编排可直接在「编排」页选择「导入 JSON 并接管」。
 4. 开启时间轴跟随，在 GakuMotion 播放。换舞台前先停止播放并释放灯具。需要回退时，退出游戏并恢复备份。
@@ -27,7 +27,7 @@
 
 `examples/moonaim/` 附带 SOS（131.8 秒）与长版（266.3 秒）两份示例，仅适配月之龟 `env_3d_live_hmsz001-00-noon`。其他舞台请使用各自的灯位编排。
 
-本次整合沿用 MoonAim 预览版中的 DLL 和面板，已安装该预览版的用户无需重复替换。已检查编译、导出符号、示例灯位匹配及压缩包完整性。角色追踪精度、帧率、换台稳定性仍待实机验证。
+Beta 2 修正了插件和面板版本号。请同时更新 DLL 与 UI，重启后核对顶部版本号。已检查编译、导出符号、示例灯位匹配及压缩包完整性。角色追踪精度、帧率、换台稳定性仍待实机验证。
 
 ---
 
