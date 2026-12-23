@@ -1,9 +1,9 @@
-static constexpr char kLtmVersion[] = "0.10.0-beta.2";
-#include <algorithm>
-#include <unordered_set>
+#include "GkLiveEquipment.hpp"
+#include <utility>
+static constexpr char kLtmVersion[] = "0.12.0-beta.2";
 #include <unordered_map>
-#include <unordered_set>
-#include <algorithm>
+#include "Stage2Policy.hpp"
+#include "GakuStageApi.h"
 #include <array>
 #include <limits>
 // GakuLTM — 学偶 Live 灯光台
@@ -147,177 +147,7 @@ namespace
 		return out;
 	}
 
-	struct Json
-	{
-		enum Kind { Null, Boolean, Number, String, Array, Object } kind = Null;
-		bool boolean = false;
-		double number = 0.0;
-		std::string text;
-		std::string key; // object member name; stored on child nodes to keep recursion well-formed
-		std::vector<Json> array;
-		std::vector<Json> object;
-
-		const Json* Get(const char* memberName) const
-		{
-			if (kind != Object || !memberName) return nullptr;
-			for (const auto& entry : object) if (entry.key == memberName) return &entry;
-			return nullptr;
-		}
-		double Num(double fallback = 0.0) const { return kind == Number ? number : fallback; }
-		bool AsBool(bool fallback = false) const { return kind == Boolean ? boolean : fallback; }
-		std::string Str(const char* fallback = "") const { return kind == String ? text : std::string(fallback); }
-	};
-
-	class JsonParser
-	{
-	public:
-		explicit JsonParser(const char* data) : cursor(data) {}
-		bool Parse(Json& out) { Skip(); return Value(out, 0); }
-		bool ParseDocument(Json& out)
-		{
-			if (!Parse(out)) return false;
-			Skip();
-			return *cursor == '\0';
-		}
-	private:
-		const char* cursor = nullptr;
-
-		void Skip()
-		{
-			while (cursor && (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n')) ++cursor;
-		}
-		bool Literal(const char* word)
-		{
-			const size_t length = strlen(word);
-			if (!cursor || strncmp(cursor, word, length) != 0) return false;
-			cursor += length;
-			return true;
-		}
-		bool Value(Json& out, int depth)
-		{
-			if (!cursor || depth > 48) return false;
-			Skip();
-			if (*cursor == '{') return Object(out, depth);
-			if (*cursor == '[') return Array(out, depth);
-			if (*cursor == '"') { out.kind = Json::String; return String(out.text); }
-			if (Literal("true")) { out.kind = Json::Boolean; out.boolean = true; return true; }
-			if (Literal("false")) { out.kind = Json::Boolean; out.boolean = false; return true; }
-			if (Literal("null")) { out.kind = Json::Null; return true; }
-			return Number(out);
-		}
-		bool String(std::string& out)
-		{
-			if (!cursor || *cursor != '"') return false;
-			++cursor;
-			out.clear();
-			while (cursor && *cursor && *cursor != '"')
-			{
-				const char c = *cursor++;
-				if (c != '\\') { out += c; continue; }
-				const char escape = *cursor ? *cursor++ : '\0';
-				switch (escape)
-				{
-				case '"': out += '"'; break;
-				case '\\': out += '\\'; break;
-				case '/': out += '/'; break;
-				case 'b': out += '\b'; break;
-				case 'f': out += '\f'; break;
-				case 'n': out += '\n'; break;
-				case 'r': out += '\r'; break;
-				case 't': out += '\t'; break;
-				case 'u':
-				{
-					unsigned code = 0;
-					for (int i = 0; i < 4 && cursor && isxdigit(static_cast<unsigned char>(*cursor)); ++i)
-					{
-						const char digit = *cursor++;
-						code = code * 16 + (digit <= '9' ? digit - '0' : (digit | 0x20) - 'a' + 10);
-					}
-					if (code < 0x80) out += static_cast<char>(code);
-					else if (code < 0x800)
-					{
-						out += static_cast<char>(0xC0 | (code >> 6));
-						out += static_cast<char>(0x80 | (code & 0x3F));
-					}
-					else
-					{
-						out += static_cast<char>(0xE0 | (code >> 12));
-						out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-						out += static_cast<char>(0x80 | (code & 0x3F));
-					}
-					break;
-				}
-				default: break;
-				}
-			}
-			if (cursor && *cursor == '"') { ++cursor; return true; }
-			return false;
-		}
-		bool Number(Json& out)
-		{
-			char* end = nullptr;
-			const double value = strtod(cursor, &end);
-			if (end == cursor) return false;
-			cursor = end;
-			out.kind = Json::Number;
-			out.number = value;
-			return true;
-		}
-		bool Array(Json& out, int depth)
-		{
-			out.kind = Json::Array;
-			++cursor;
-			Skip();
-			if (cursor && *cursor == ']') { ++cursor; return true; }
-			while (cursor)
-			{
-				Json item;
-				if (!Value(item, depth + 1)) return false;
-				out.array.push_back(std::move(item));
-				Skip();
-				if (cursor && *cursor == ',') { ++cursor; continue; }
-				if (cursor && *cursor == ']') { ++cursor; return true; }
-				return false;
-			}
-			return false;
-		}
-		bool Object(Json& out, int depth)
-		{
-			out.kind = Json::Object;
-			++cursor;
-			Skip();
-			if (cursor && *cursor == '}') { ++cursor; return true; }
-			while (cursor)
-			{
-				Skip();
-				std::string key;
-				if (!String(key)) return false;
-				Skip();
-				if (!cursor || *cursor != ':') return false;
-				++cursor;
-				Json value;
-				if (!Value(value, depth + 1)) return false;
-				value.key = std::move(key);
-				out.object.emplace_back(std::move(value));
-				Skip();
-				if (cursor && *cursor == ',') { ++cursor; continue; }
-				if (cursor && *cursor == '}') { ++cursor; return true; }
-				return false;
-			}
-			return false;
-		}
-	};
-
-	bool ParseJson(const std::string& text, Json& out)
-	{
-		if (text.find('\0') != std::string::npos) return false;
-		const size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
-		JsonParser parser(text.c_str() + start);
-		Json parsed;
-		if (!parser.ParseDocument(parsed)) return false;
-		out = std::move(parsed);
-		return true;
-	}
+	#include "Json.inl"
 
 	// ----------------------------------------------------------------- types
 	struct Vec3 { float x = 0, y = 0, z = 0; };
@@ -1288,6 +1118,7 @@ namespace
 		bool available = false;
 		bool playing = false;
 		bool nativeClock = false;
+		bool stageClock = false;
 		std::string state = "unavailable";
 		double time = 0;
 		double duration = 0;
@@ -1363,9 +1194,8 @@ namespace
 	std::atomic<double> g_beamUpdateMsTotal{ 0.0 };
 	std::atomic<int> g_beamUpdateCount{ 0 };
 	std::atomic<int> g_renderFrameCount{ 0 };
-	double g_beamSmoothTime = 0.0;          // 用真实时间外推的平滑时间
-	ULONGLONG g_beamSmoothSampleTick = 0;   // 最近一次时间轴采样时刻
-	double g_beamSmoothRaw = -1.0;
+	Stage2::Clock webClock;
+	
 	std::atomic<bool> g_sceneDumpRequested{ false };
 	std::atomic<ULONGLONG> g_lastSceneChangeTick{ 0 };
 	std::string g_sceneDumpKeyword;              // 只 dump 名字含该关键词的对象（空=默认列表）
@@ -5316,6 +5146,7 @@ namespace
 	constexpr char kStageFixtureStage[] = "env_3d_live_all006-00-night";
 	bool HasStageBeamLocked(int id);
 	bool IsStageFixtureLocked(int id);
+    bool ProtectedStageLightLocked(const LightInfo& light);
 	// Stage-owned tracks may only be written while their lease is valid in the
 	// same frame. Otherwise Unity may already be tearing the scene down and a
 	// write through the cached wrapper faults inside GameAssembly's GC check.
@@ -5333,7 +5164,7 @@ namespace
 			for (const LightInfo& light : g_lights)
 			{
 				if (light.id != track.id) continue;
-				if ((stageFixture || IsStageFixtureLocked(light.id) || light.path == kStageFixturePath) && !HasStageBeamLocked(light.id)) continue;
+				if ((stageFixture || ProtectedStageLightLocked(light)) && !HasStageBeamLocked(light.id)) continue;
 				if (!track.name.empty() && light.name != track.name) continue;
 				if (!track.path.empty() && !light.path.empty() && light.path != track.path) continue;
 				match = &light;
@@ -5343,7 +5174,7 @@ namespace
 			{
 				std::vector<const LightInfo*> named;
 				for (const LightInfo& light : g_lights)
-					if (light.name == track.name && light.path != kStageFixturePath && !IsStageFixtureLocked(light.id)) named.push_back(&light);
+					if (light.name == track.name && !ProtectedStageLightLocked(light)) named.push_back(&light);
 				std::vector<const LightInfo*> pathed;
 				for (const LightInfo* candidate : named)
 					if (!track.path.empty() && candidate->path == track.path) pathed.push_back(candidate);
@@ -5464,10 +5295,10 @@ namespace
 
 	float IntensityCapForTrack(const Track& track)
 	{
-		std::string lowered;
-		lowered.reserve(track.name.size());
-		for (char ch : track.name) lowered.push_back(static_cast<char>(::tolower(static_cast<unsigned char>(ch))));
-		return lowered.find("beam") != std::string::npos ? kMaxBeamIntensity : kMaxWrittenIntensity;
+        constexpr std::string_view beam="beam";
+        const auto found=std::search(track.name.begin(),track.name.end(),beam.begin(),beam.end(),
+            [](unsigned char a,char b){return std::tolower(a)==b;});
+        return found!=track.name.end() ? kMaxBeamIntensity : kMaxWrittenIntensity;
 	}
 
 	void ApplyStaticsLocked()
@@ -5656,7 +5487,8 @@ namespace
 
 	double CurrentApplyTimeLocked()
 	{
-		if (g_transport.available && g_transport.playing) return g_transport.time;
+		if (g_transport.available && g_transport.playing)
+            return g_transport.nativeClock ? g_transport.time : webClock.at(GetTickCount64(), g_transport.duration);
 		if (g_previewValid) return g_previewTime;
 		if (g_hasTransportSample) return g_transport.time;
 		return 0.0;
@@ -5664,8 +5496,10 @@ namespace
 
 	bool SameQuat(const Quat& a, const Quat& b)
 	{
-		const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-		return fabsf(fabsf(dot) - 1.0f) < 1e-5f;
+        // Squared distance remains precise for slow sweeps where dot rounds to 1.
+        const float sign=(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)<0.f?-1.f:1.f;
+        const float x=a.x-sign*b.x, y=a.y-sign*b.y, z=a.z-sign*b.z, w=a.w-sign*b.w;
+        return x*x+y*y+z*z+w*w < 1e-8f;
 	}
 
 	// 原生体积光束：GakuStage 挂载的舞台用 VLB 画可见光束。类型按托管名解析，
@@ -5673,12 +5507,13 @@ namespace
 	void* BeamTypeObject()
 	{
 		static void* cached = nullptr;
-		static bool tried = false;
-		if (tried) return cached;
-		tried = true;
+		static ULONGLONG retryAt = 0;
+        const auto now = GetTickCount64();
+        if (cached || now < retryAt) return cached;
+        retryAt = now + 3000;
 		if (!g_api.methods.typeGetType || !g_api.stringNew) return nullptr;
 		void* klass = FindClassAnywhere("VLB", "VolumetricLightBeamSD");
-		if (!klass) klass = FindClassAnywhere("VLB", "VolumetricLightBeamHD");
+		// Only SD fields are validated by MoonSnapshot.
 		if (!klass) return nullptr;
 		const char* qualified = "VLB.VolumetricLightBeamSD, quaunity-volumetriclightbeam.Runtime";
 		void* text = g_api.stringNew(qualified);
@@ -5736,7 +5571,9 @@ namespace
 
 	// Updated by Tick. The panel reads these values without invoking Unity from WebView.
 	struct StagePanelState
-	{
+    {
+        bool stock=false;
+        Stage2::Flags flags{};
 		std::string stage;
 		const char* status = "waiting";
 		int scene = 0;
@@ -5758,8 +5595,20 @@ namespace
 	unsigned g_stagePanelCommandRevision = 0;
 	std::string g_stagePanelCommandError;
 
-	bool StageLightingLeaseService(GakuStageLightingLeaseV1& lease)
-	{
+	#include "Stage2Bridge.inl"
+    // Generic binding and the periodic scene dimmer must not bypass Stage handoff.
+    bool ProtectedStageLightLocked(const LightInfo& light) {
+        return light.path==kStageFixturePath || HasStageBeamLocked(light.id) ||
+            IsStageFixtureLocked(light.id) ||
+            (stageLoaded() && !g_createdIds.count(light.id) && Stage2::candidate(light.path,light.type));
+    }
+    bool StageLightingLeaseService(GakuStageLightingLeaseV1& lease)
+    {
+        if (g_stagePanel.stock) {
+            if (!localStage.scene || !stageLoaded() || g_stagePanel.stage!=stageNow.activeStageId) return false;
+            lease={1,sizeof(lease),LocalAcquire,LocalValidate,LocalRelease};
+            return true;
+        }
 		return g_host && g_host->queryService &&
 			g_host->queryService(g_host->hostContext, GAKU_STAGE_LIGHTING_LEASE_SERVICE,
 				GAKU_STAGE_LIGHTING_LEASE_VERSION, sizeof(lease), &lease) == GAKU_OK &&
@@ -5787,7 +5636,8 @@ namespace
 		state.beam = matched;
 		state.scene = GetObjectScene(lightGo);
 		const int beamId = matched ? GetInstanceId(matched) : 0;
-		if (!state.scene || (matched && !beamId) || !StageLightingLeaseService(state.lease)) return false;
+		if (g_stagePanel.stock && (state.scene!=localStage.scene || !IsStageFixtureLocked(lightId))) return false;
+        if (!state.scene || (matched && !beamId) || !StageLightingLeaseService(state.lease)) return false;
 		if (matched)
 		{
 			if (!g_api.findField || !g_api.objectClassOf || !g_api.fieldGetValue || !g_api.fieldSetValue ||
@@ -5870,6 +5720,7 @@ namespace
 	}
 
 
+#include "Dmx.inl"
 // Match only the mounted hmsz-001 receiver, never clone lights or retain Unity objects.
 bool MoonSnapshot(void* matched, StageBeamState& state) {
  state.beam=matched;
@@ -5908,9 +5759,13 @@ bool MoonSnapshot(void* matched, StageBeamState& state) {
 
  return true;
 }
+#include "Pivot.inl"
 struct MoonSaved {
  StageBeamState original; Quat home;
  std::string path;
+ Color lastColor{};
+ float lastIntensity=-1.f;
+ Pivot::Rig rig{}; bool warned=false;
 };
 std::unordered_map<int,MoonSaved> moonSaved;
 
@@ -5950,8 +5805,11 @@ static std::vector<void*> AimBeams(int scene,bool release){
  static auto byId=Method(g_api.objectClass,"FindObjectFromInstanceID",1);
  static ULONGLONG next=0;
  auto now=GetTickCount64();
+ static int lastScene=0;
+ if(scene!=lastScene || release) {next=0;lastScene=scene;}
+ if(!release && moonSaved.empty() && now<next) return {};
  if(!byId || release || moonSaved.empty() || now>=next) {
-   next=now+5000;return FindBeams(false);
+   next=release?0:now+5000;return FindBeams(false);
  }
  std::vector<void*> list; list.reserve(moonSaved.size());
  for(auto& item:moonSaved){
@@ -5959,13 +5817,15 @@ static std::vector<void*> AimBeams(int scene,bool release){
    auto obj=InvokeEx(nullptr,byId,args).value;
    if(obj)list.push_back(obj);
  }
- if(list.empty()){next=0;return FindBeams(false);}
+ // A destroyed light must not force a full scan on every frame.
  return list;
 }
 int moonScene=0;
 void MoonUpdate(bool release=false) {
  
+ const double clock=CurrentApplyTimeLocked();
  Pose poses[3]{}; Quat delta[3]{}; bool turns[3]{};
+ bool external[3]{};
  int scene=0, mask=0;
  for (auto& track:g_tracks) {
   if(!track.stageOwned || !track.resolved) continue;
@@ -5977,7 +5837,9 @@ void MoonUpdate(bool release=false) {
   if(it==g_stageBeams.end() || !it->second.beam || !StageLeaseCurrent(it->second)) continue;
   if(scene && scene!=it->second.scene) return;
   scene=it->second.scene;
-  if(SampleTrack(track,CurrentApplyTimeLocked(),poses[n]) && poses[n].hasColor) {
+  const bool sampled=SampleTrack(track,clock,poses[n]);
+  if(!release) external[n]=Dmx::apply(track.id,poses[n]);
+  if((sampled || external[n]) && poses[n].hasColor) {
     mask|=1<<n;
     Pose first{};
     if(poses[n].hasRotation && SampleTrack(track,0.,first) && first.hasRotation) {
@@ -5987,6 +5849,10 @@ void MoonUpdate(bool release=false) {
     }
    }
  }
+ if(release && !scene && moonScene){
+   for(auto& item:g_stageBeams)
+     if(item.second.scene==moonScene && StageLeaseCurrent(item.second)){scene=moonScene;break;}
+ }
  aimValid=aimValid && scene==moonScene;
  if(!scene || scene!=moonScene) {moonSaved.clear();moonScene=scene;}
  if(!scene || !g_api.methods.componentTransform) return;
@@ -5994,7 +5860,6 @@ void MoonUpdate(bool release=false) {
  if(release && moonSaved.empty()) return;
 
  if(!release) UpdateFocus(scene); else aimValid=false;
- const double clock=CurrentApplyTimeLocked();
  static ULONGLONG report=0;
  if(GetTickCount64()>report){
    report=GetTickCount64()+5000;
@@ -6007,18 +5872,29 @@ void MoonUpdate(bool release=false) {
   if(!id) continue;
   auto transform=InvokeEx(beam,g_api.methods.componentTransform,nullptr).value;
   if(!transform) continue;
+  auto it=moonSaved.find(id);
   auto setDirection=[&](Quat q){
-    float v[]{q.x,q.y,q.z,q.w}; void* args[]{v};
+    if(it==moonSaved.end()) return;
+    auto& rig=it->second.rig;
+    if(rig.pan){
+      if(!Pivot::drive(rig,transform,q,release) && !it->second.warned){
+        it->second.warned=true;
+        Log("[LTM] pivot stale or write failed id=%d",id);
+      }
+      return;
+    }
+    Quat actual{};
+    if(!release && ReadQuat(g_api.methods.transformGetRotation,transform,actual) && SameQuat(actual,q))return;
+    void* args[]{&q};
     if(g_api.methods.transformSetRotation) InvokeOk(transform,g_api.methods.transformSetRotation,args);
   };
-  auto prev=moonSaved.find(id);
-  auto path=prev==moonSaved.end()?BuildPath(transform):prev->second.path;
+  std::string newPath;
+  if(it==moonSaved.end()) newPath=BuildPath(transform);
+  const auto& path=it==moonSaved.end()?newPath:it->second.path;
   if(path.rfind("EquipmentReceiver_hmsz-001/",0)!=0) continue;
   auto pos=path.find("/lightpar-");
   if(pos==std::string::npos) pos=path.find("/lightmoving-");
   if(pos==std::string::npos) continue;
-  auto it=moonSaved.find(id);
-  if(it!=moonSaved.end() && it->second.path!=path) continue;
   if(release) {
    if(it==moonSaved.end()) continue;
    auto s=it->second.original; s.beam=beam;
@@ -6033,6 +5909,11 @@ void MoonUpdate(bool release=false) {
    Vec3 e{};
    if(!ReadVec3(g_api.methods.transformGetEuler,transform,e)) continue;
    it=moonSaved.emplace(id,MoonSaved{s,EulerToQuat(e),path}).first;
+   if(path.find("/lightmoving-")!=std::string::npos){
+     auto& rig=it->second.rig;
+     bool bound=Pivot::bind(rig,transform);
+     Log("[LTM] pivot id=%d bound=%d pan=%d tilt=%d path=%s",id,int(bound),rig.pan,rig.tilt,path.c_str());
+   }
   }
   auto s=it->second.original; s.beam=beam;
   unsigned index=0;
@@ -6041,7 +5922,7 @@ void MoonUpdate(bool release=false) {
   auto& p=poses[index%3];
 
   Vec3 origin{};
-  if(aimValid && ReadVec3(g_api.methods.transformGetPosition,transform,origin)){
+  if(!external[index%3] && aimValid && ReadVec3(g_api.methods.transformGetPosition,transform,origin)){
     auto q=LookRotationTowards(origin,aimCenter);
     bool follow=index%6==0;
     if(!follow){
@@ -6053,11 +5934,19 @@ void MoonUpdate(bool release=false) {
     setDirection(q);
   } else if(turns[index%3]) setDirection(Multiply(delta[index%3],it->second.home));
   float v=std::clamp(p.intensity*g_gain.load()/10.f,0.f,1.f);
-  if(aimValid && index%6==0) v*=.55f;
-  if(WriteStageBeam(s,p.color,p.enabled?v:0.f,p.enabled?v:0.f,true,false)) ++writes;
+  if(!external[index%3] && aimValid && index%6==0) v*=.55f;
+  if(!p.enabled) v=0.f;
+  auto& cached=it->second;
+  if(fabsf(cached.lastIntensity-v)<1e-5f && fabsf(cached.lastColor.r-p.color.r)<1e-5f &&
+     fabsf(cached.lastColor.g-p.color.g)<1e-5f && fabsf(cached.lastColor.b-p.color.b)<1e-5f) continue;
+  if(WriteStageBeam(s,p.color,v,v,true,false)) {
+    cached.lastColor=p.color;cached.lastIntensity=v;++writes;
+  }
  }
- static int last=-1;
- if(writes!=last){Log("[LTM] Moon native VLB scene=%d writes=%d",scene,writes);last=writes;}
+ static ULONGLONG nextLog=0;
+ if(writes && GetTickCount64()>=nextLog){
+    Log("[LTM] Moon native VLB scene=%d writes=%d",scene,writes);nextLog=GetTickCount64()+5000;
+ }
  if(release) moonSaved.clear();
 }
 	bool DetachStageBeamLocked(int lightId, bool restore = true)
@@ -6139,9 +6028,12 @@ void MoonUpdate(bool release=false) {
 				continue;
 			}
 			Pose pose;
-			if (!SampleTrack(track, time, pose)) continue;
+			const bool sampled=SampleTrack(track,time,pose);
+            const bool dmx=track.stageOwned && Dmx::apply(track.id,pose);
+            if(!sampled && !dmx) continue;
+            if(!sampled) pose.hasPosition=false;
 
-      if(aimValid && track.stageOwned && (track.name=="Spot Light_S_01" || track.name=="Spot Light_S_02" ||
+      if(!dmx && aimValid && track.stageOwned && (track.name=="Spot Light_S_01" || track.name=="Spot Light_S_02" ||
           track.name=="LightShaft_01" || track.name=="LightShaft_02" || track.name=="SpotLight_Chara_cut-74")){
         Vec3 origin{};
         if(ReadVec3(g_api.methods.transformGetPosition,track.transform,origin)){
@@ -6177,9 +6069,9 @@ void MoonUpdate(bool release=false) {
 				fabsf(applied.position.x - pose.position.x) > 1e-5f ||
 				fabsf(applied.position.y - pose.position.y) > 1e-5f ||
 				fabsf(applied.position.z - pose.position.z) > 1e-5f);
-			const bool rotationChanged = pose.hasRotation && ((aimValid && track.stageOwned && (track.name.find("LightShaft")!=std::string::npos || track.name.find("Spot Light_S_")==0 || track.name=="SpotLight_Chara_cut-74")) || force || !applied.valid || !applied.hasRotation ||
-				!SameQuat(applied.rotation, pose.rotation));
-			const bool enabledChanged = force || !applied.valid || applied.enabled != pose.enabled;
+			const bool rotationChanged = pose.hasRotation && (force || !applied.valid || !applied.hasRotation ||
+                !SameQuat(applied.rotation, pose.rotation));
+            const bool enabledChanged = force || !applied.valid || applied.enabled != pose.enabled;
 			const bool colorChanged = pose.hasColor && (force || !applied.hasColor ||
 				fabsf(applied.color.r - pose.color.r) > 1e-4f ||
 				fabsf(applied.color.g - pose.color.g) > 1e-4f ||
@@ -6229,34 +6121,11 @@ void MoonUpdate(bool release=false) {
 				void* args[]{ value };
 				InvokeOk(track.transform, g_api.methods.transformSetRotation, args);
 			}
-			if (g_api.methods.behaviourSetEnabled)
+			if (enabledChanged && g_api.methods.behaviourSetEnabled)
 			{
 				bool value = pose.enabled;
 				void* args[]{ &value };
 				InvokeOk(track.component, g_api.methods.behaviourSetEnabled, args);
-			}
-			if (pose.hasColor && g_api.methods.lightSetColor)
-			{
-				const bool changed = !applied.hasColor ||
-					fabsf(applied.color.r - pose.color.r) > 1e-4f ||
-					fabsf(applied.color.g - pose.color.g) > 1e-4f ||
-					fabsf(applied.color.b - pose.color.b) > 1e-4f ||
-					fabsf(applied.intensity - pose.intensity) > 1e-4f;
-				if (changed)
-				{
-					float color[4]{ pose.color.r, pose.color.g, pose.color.b, 1.0f };
-					void* colorArgs[]{ color };
-					InvokeOk(track.component, g_api.methods.lightSetColor, colorArgs);
-					if (g_api.methods.lightSetIntensity)
-					{
-						float value = pose.intensity;
-						void* intensityArgs[]{ &value };
-						InvokeOk(track.component, g_api.methods.lightSetIntensity, intensityArgs);
-					}
-					applied.color = pose.color;
-					applied.intensity = pose.intensity;
-					applied.hasColor = true;
-				}
 			}
 			applied.valid = true;
 			if (positionChanged) { applied.position = pose.position; applied.hasPosition = true; }
@@ -6299,29 +6168,9 @@ void MoonUpdate(bool release=false) {
 		const double rawTime = CurrentApplyTimeLocked();
 		double time = rawTime + g_beamBeatOffset.load(std::memory_order_relaxed);
 		const ULONGLONG nowTick = GetTickCount64();
-		if (g_transport.available && g_transport.playing && !g_transport.nativeClock)
-		{
-			// GakuMotion 时间轴通常 30Hz 才更新一次；用墙钟外推，避免光柱每两帧才动一次的“顿挫”。
-			if (rawTime != g_beamSmoothRaw)
-			{
-				g_beamSmoothRaw = rawTime;
-				g_beamSmoothSampleTick = nowTick;
-				g_beamSmoothTime = rawTime;
-			}
-			else
-			{
-				g_beamSmoothTime += static_cast<double>(nowTick - g_beamSmoothSampleTick) * 0.001;
-				g_beamSmoothSampleTick = nowTick;
-			}
-			time = g_beamSmoothTime + g_beamBeatOffset.load(std::memory_order_relaxed);
-		}
-		else
-		{
-			g_beamSmoothRaw = -1.0;
-			if (!g_previewValid && !g_hasTransportSample)
-				time = static_cast<double>(nowTick) * 0.001; // 无时间轴时保持摄影棚呼吸效果
-		}
-		// 呼吸包络取自 GakuMotion 的舞台灯光采样：四拍一周期、余弦形，
+		if (!g_previewValid && !g_hasTransportSample)
+            time = static_cast<double>(nowTick) * 0.001;
+        // 呼吸包络取自 GakuMotion 的舞台灯光采样：四拍一周期、余弦形，
 		// 亮度最低 0.4、永不归零，不会像每拍正弦那样过零频闪。
 		// 曲目带曲库节拍时按真实歌曲的拍数呼吸，否则退回面板 BPM。
 		const float breath = g_libraryTempo.valid
@@ -6771,15 +6620,16 @@ void MoonUpdate(bool release=false) {
 		// Manual preview survives repeated polling of the same paused position.
 		// Playback, seeks and transport state changes reclaim the timeline.
 		if (!g_hasTransportSample || fresh.playing || fresh.time != g_transport.time ||
-			fresh.state != g_transport.state || fresh.duration != g_transport.duration)
+			fresh.stageClock != g_transport.stageClock || fresh.state != g_transport.state || fresh.duration != g_transport.duration)
 			g_previewValid = false;
-		g_transport = fresh;
+		webClock.sample(fresh.time,fresh.speed,fresh.playing && !fresh.nativeClock,GetTickCount64());
+        g_transport = fresh;
 		g_hasTransportSample = true;
 	}
 
 	bool DecodeMotionClock(const GakuMotionClockSnapshotV1& snapshot, Transport& transport)
 	{
-		// PlaybackState ordering in GakuMotion v0.2.0-rc.1.
+		// PlaybackState ordering in GakuMotion clock ABI v1, including fork-v5.0.13.
 		static constexpr const char* states[] = { "stopped", "playing", "paused", "preview" };
 		if (snapshot.abiVersion != GAKU_MOTION_CLOCK_VERSION || snapshot.structSize != sizeof(snapshot) ||
 			snapshot.playbackState >= 4 || !std::isfinite(snapshot.currentTimeSeconds) ||
@@ -6820,7 +6670,23 @@ void MoonUpdate(bool release=false) {
 	}
 
 	void PollTransport()
-	{
+    {
+        if (useStageClock.load()) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (stageLoaded() && std::isfinite(stageNow.timeSeconds)) {
+                Transport fresh;
+                fresh.stageClock=fresh.nativeClock=fresh.available=true;
+                fresh.playing=stagePlaying;
+                fresh.time=std::clamp(stageNow.timeSeconds,0.f,stageNow.durationSeconds);
+                fresh.duration=stageNow.durationSeconds;
+                fresh.state=stagePlaying?"playing":"paused";
+                AcceptTransportSampleLocked(fresh);
+            } else {
+                g_transport.available=g_transport.playing=false;
+                g_transport.state="unavailable";
+            }
+            return;
+        }
 		const auto now = std::chrono::steady_clock::now();
 		Transport native;
 		if (QueryNativeMotionClock(native, now))
@@ -7122,7 +6988,7 @@ void MoonUpdate(bool release=false) {
 		out += ",\"previewTime\":" + JsonNumber(CurrentApplyTimeLocked(), 9);
 		const char* source = !g_follow ? "off" :
 			(g_previewValid && !playing) ? "preview" :
-			g_transport.available ? "gakumotion" : g_hasTransportSample ? "held" : "waiting";
+			g_transport.available ? (g_transport.stageClock ? "gakustage" : "gakumotion") : g_hasTransportSample ? "held" : "waiting";
 		out += ",\"clockSource\":\"" + std::string(source) + "\"";
 		out += ",\"scanRevision\":" + std::to_string(g_scanRevision);
 		out += ",\"trackRevision\":" + std::to_string(g_trackRevision);
@@ -7248,7 +7114,41 @@ void MoonUpdate(bool release=false) {
 		std::string errorCode;
 		std::string errorMessage;
 
-		if (method == "lighting.state")
+		if(method=="lighting.dmx") {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            auto* action=params?params->Get("action"):nullptr;
+            if(action){
+                auto op=action->Str();
+                if(!Dmx::pending.empty() || (op!="start" && op!="stop" && op!="export") ||
+                   (Dmx::running && op!="stop")){ok=false;errorCode="busy";errorMessage="请先停止接收或等待操作完成";}
+                else {
+                    Dmx::requestedLive=params->Get("live") && params->Get("live")->AsBool();
+                    Dmx::pending=op;
+                }
+            }
+            result=R"({"running":)"+std::string(Dmx::running?"true":"false")+R"(,"busy":)"+
+                (Dmx::pending.empty()?"false":"true")+R"(,"note":")"+JsonEscape(Dmx::note)+R"("})";
+        }
+        else if (method == "lighting.clock.select") {
+            const auto* value=params?params->Get("source"):nullptr;
+            if (!value || (value->Str()!="motion" && value->Str()!="stage")) {
+                ok=false;errorCode="invalid_params";errorMessage="未知时钟来源";
+            } else useStageClock.store(value->Str()=="stage");
+        }
+        else if (method == "lighting.stage.tracks") {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto* id=params?params->Get("stage"):nullptr;
+            const auto* restore=params?params->Get("restore"):nullptr;
+            if (!id || !restore || restore->kind!=Json::Boolean || !g_stagePanel.stock ||
+                id->Str()!=g_stagePanel.stage || trackRequest || g_stagePanelCommand || !g_stageBeams.empty() ||
+                (restore->AsBool()? !changedTracks : (!g_stagePanel.scene || g_stagePanel.flags.suppressed() || !g_stagePanel.flags.conflicts()))) {
+                ok=false;errorCode="busy";errorMessage="请确认舞台状态并先释放已接管灯具";
+            } else {
+                trackRequest=StageTrackRequest{id->Str(),restore->AsBool()};
+                stageNotice="等待舞台确认…";
+            }
+        }
+        else if (method == "lighting.state")
 		{
 			result = StateJson();
 		}
@@ -7287,8 +7187,21 @@ void MoonUpdate(bool release=false) {
 			std::lock_guard<std::mutex> lock(g_mutex);
 			if (method == "lighting.stage.state")
 			{
-				result = R"({"stage":")" + JsonEscape(g_stagePanel.stage) + R"(","status":")" + g_stagePanel.status +
-					R"(","scene":)" + std::to_string(g_stagePanel.scene) + R"(,"fixtures":[)";
+				unsigned heads=0,moving=0;
+                for(const auto& entry:moonSaved){
+                    const auto& saved=entry.second;
+                    if(saved.path.find("/lightmoving-")==std::string::npos)continue;
+                    ++moving;
+                    if(saved.rig.pan && !saved.warned)++heads;
+                }
+                result = R"({"stage":")" + JsonEscape(g_stagePanel.stage) + R"(","status":")" + g_stagePanel.status +
+					R"(","scene":)" + std::to_string(g_stagePanel.scene) + R"(,"stock":)" + (g_stagePanel.stock?"true":"false") +
+                    R"(,"moving":)" + std::to_string(moving) + R"(,"heads":)" + std::to_string(heads) +
+                    R"(,"switching":)" + (trackRequest?"true":"false") +
+                    R"(,"changed":)" + std::to_string(changedTracks) +
+                    R"(,"conflicts":)" + std::to_string(g_stagePanel.flags.conflicts()) +
+                    R"(,"stageClock":)" + (useStageClock.load()?"true":"false") +
+                    R"(,"notice":")" + JsonEscape(stageNotice) + R"(","fixtures":[)";
 				for (const auto& fixture : g_stagePanel.fixtures)
 				{
 					if (result.back() != '[') result += ',';
@@ -7308,7 +7221,7 @@ void MoonUpdate(bool release=false) {
 				const auto fixture = std::find_if(g_stagePanel.fixtures.begin(), g_stagePanel.fixtures.end(),
 					[&](const auto& entry) { return light && light->Num() == entry.id; });
 				if (!scene || !g_stagePanel.scene || fixture == g_stagePanel.fixtures.end() ||
-					scene->Num() != g_stagePanel.scene || g_stagePanelCommand)
+					scene->Num() != g_stagePanel.scene || g_stagePanelCommand || trackRequest || std::string_view(g_stagePanel.status)!="ready")
 				{
 					ok = false; errorCode = "stage_changed"; errorMessage = "舞台灯状态已变化，请稍后重试。";
 				}
@@ -8258,7 +8171,7 @@ void MoonUpdate(bool release=false) {
 		{
 			if (!light.component || !light.transform || IsCreatedLight(light.id)) continue;
 			// 方向光通常是游戏的主光（URP 主光），关掉会让部分后处理/渲染空指针崩溃。
-			if (light.type == 1) continue;
+			if (light.type == 1 || ProtectedStageLightLocked(light)) continue;
 			// Restore and enforce only lights disabled by this override.
 			if ((enabled || trackedOnly) && !g_sceneDimmed.count(light.id)) continue;
 			if (!IsAlive(light.component)) continue;
@@ -8419,7 +8332,7 @@ void MoonUpdate(bool release=false) {
 			if (track.id == id) return ToolWriteJson(R"({"ok":false,"error":"light_already_tracked"})", capacity, out, required);
 		if (g_tracks.size() >= 256) return ToolWriteJson(R"({"ok":false,"error":"track_limit"})", capacity, out, required);
 		GakuStageLightingLeaseV1 service{};
-		if (!StageLightingLeaseService(service))
+		if (trackRequest || (g_stagePanel.stock && !IsStageFixtureLocked(id)) || !StageLightingLeaseService(service))
 			return ToolWriteJson(R"({"ok":false,"error":"stage_service_unavailable"})", capacity, out, required);
 		if (g_snapshots.count(id))
 			return ToolWriteJson(R"({"ok":false,"error":"light_already_modified"})", capacity, out, required);
@@ -8487,25 +8400,13 @@ void MoonUpdate(bool release=false) {
 			R"(,"beamRestored":)" + (beamRestored ? "true" : "false") + '}', capacity, out, required);
 	}
 
-	StagePanelState ReadStagePanel()
-	{
-		StagePanelState panel;
-		GakuWebPanelServiceV1 stage{};
-		if (!g_host || !g_host->queryService || g_host->queryService(g_host->hostContext,
-			"gakustage.web-panel/v1", GAKU_WEB_PANEL_VERSION, sizeof(stage), &stage) != GAKU_OK ||
-			!stage.handleMessage) return panel;
-		constexpr char request[] = R"({"v":1,"id":0,"type":"request","method":"stage.status","params":{}})";
-		std::vector<char> reply(8192);
-		uint32_t required = 0;
-		auto result = stage.handleMessage(stage.context, request, static_cast<uint32_t>(reply.size()), reply.data(), &required);
-		if (result == GAKU_E_SIZE && required > reply.size() && required <= 65536)
-		{
-			reply.resize(required);
-			result = stage.handleMessage(stage.context, request, required, reply.data(), &required);
-		}
-		Json response;
-		if (result != GAKU_OK || !ParseJson(reply.data(), response)) return panel;
-		const Json* mount = response.Get("result");
+	#include "Stage2Fixtures.inl"
+    StagePanelState ReadStagePanel()
+    {
+        StagePanelState panel;
+        Json response;
+        if (!StageRequest(R"({"v":1,"id":0,"type":"request","method":"stage.status","params":{}})",response)) return panel;
+        const Json* mount = response.Get("result");
 		if (!mount) return panel;
 		if (const auto* id = mount->Get("activeStageId")) panel.stage = id->Str();
 		const auto* status = mount->Get("mountStatus");
@@ -8513,8 +8414,13 @@ void MoonUpdate(bool release=false) {
 		if (status->Num() == 2) { panel.status = "loading"; return panel; }
 		if (status->Num() == -1) { panel.status = "failed"; return panel; }
 		if (status->Num() != 1) return panel;
-		GakuStageLightingLeaseV1 lease{};
-		GakuStageLightingStateV1 service{};
+		const auto* version=mount->Get("pluginVersion");
+        if (version && version->Str().starts_with("2.")) {
+            ReadStockPanel(*mount,panel);
+            return panel;
+        }
+        GakuStageLightingLeaseV1 lease{};
+        GakuStageLightingStateV1 service{};
 		if (!StageLightingLeaseService(lease) ||
 			g_host->queryService(g_host->hostContext, GAKU_STAGE_LIGHTING_STATE_SERVICE,
 				GAKU_STAGE_LIGHTING_STATE_VERSION, sizeof(service), &service) != GAKU_OK || !service.getSnapshot)
@@ -8538,19 +8444,59 @@ void MoonUpdate(bool release=false) {
 		static auto nextPoll = std::chrono::steady_clock::time_point{};
 		const auto now = std::chrono::steady_clock::now();
 		std::optional<StagePanelCommand> command;
+        std::optional<StageTrackRequest> change;
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
-			if (!force && !g_panelVisible.load(std::memory_order_relaxed) && !g_stagePanelCommand && g_stageBeams.empty()) return;
-			if (!force && now < nextPoll && !g_stagePanelCommand) return;
+			if (!force && !useStageClock.load() && !trackRequest && !g_panelVisible.load(std::memory_order_relaxed) && !g_stagePanelCommand && g_stageBeams.empty()) return;
+			if (!force && now < nextPoll && !g_stagePanelCommand && !trackRequest) return;
+            change=trackRequest;
 			command = g_stagePanelCommand;
 		}
-		nextPoll = now + std::chrono::milliseconds(850);
-		auto panel = ReadStagePanel();
-		{
-			std::lock_guard<std::mutex> lock(g_mutex);
-			if (panel.scene)
-			{
-				GakuStageLightingFixturesV1 discovery{};
+		nextPoll = now + std::chrono::milliseconds(useStageClock.load() || localStage.scene ? 350 : 850);
+        stagePlaying=false;
+        auto panel = ReadStagePanel();
+        if(change) {
+            unsigned previous=0;
+            bool valid=false;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                previous=changedTracks;
+                valid=panel.stock && change->stage==panel.stage && stageLoaded() &&
+                    g_stageBeams.empty() && (change->restore ||
+                    (!panel.flags.suppressed() && g_stagePanel.scene && g_stagePanel.stage==panel.stage));
+            }
+            const unsigned mask=change->restore ? previous : panel.flags.conflicts();
+            const unsigned applied=valid ? SwitchTracks(panel.stage,mask,change->restore) : 0;
+            panel=ReadStagePanel();
+            valid=valid && panel.stock && panel.stage==change->stage && applied==mask &&
+                (change->restore ? (panel.flags.enabled & mask)==mask : !panel.flags.conflicts());
+            std::lock_guard<std::mutex> guard(g_mutex);
+            if(change->restore) changedTracks&=~applied;
+            else if(applied) {changedTracks|=applied;changedMount=change->stage;}
+            stageNotice=valid ? (change->restore?"已恢复本次关闭的灯轨":"原生灯轨已暂停") : "切换未完成，请核对 Stage 灯轨";
+            trackRequest.reset();
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if(panel.stock) {
+                PopulateStockLocked(panel);
+                if(!change && panel.flags.conflicts() && changedTracks) {
+                    changedTracks &= ~panel.flags.enabled;
+                    stageNotice.clear();
+                }
+            }
+            const int newScene=panel.stock && std::string_view(panel.status)=="ready" ? panel.scene : 0;
+            if(localStage.scene && localStage.scene!=newScene) {
+                localStage.invalidate();
+                moonSaved.clear();aimValid=false;
+                DropExpiredStageLeasesLocked();
+                for(auto& f:panel.fixtures) f.leased=false;
+                if(panel.stock) g_scanRequested.store(true,std::memory_order_relaxed);
+            }
+            localStage.scene=newScene;
+            if (panel.scene && !panel.stock)
+            {
+                GakuStageLightingFixturesV1 discovery{};
 				const bool canDiscover = g_host->queryService(g_host->hostContext, GAKU_STAGE_LIGHTING_FIXTURES_SERVICE,
 					1, sizeof(discovery), &discovery) == GAKU_OK && discovery.enumerate;
 				if (canDiscover)
@@ -8594,7 +8540,7 @@ void MoonUpdate(bool release=false) {
 		if (!command) return;
 
 		std::string error;
-		if (command->scene != panel.scene || std::none_of(panel.fixtures.begin(), panel.fixtures.end(),
+		if (std::string_view(panel.status)!="ready" || command->scene != panel.scene || std::none_of(panel.fixtures.begin(), panel.fixtures.end(),
 			[&](const auto& fixture) { return fixture.id == command->light; }))
 			error = "舞台或灯具已切换，请重新选择。";
 		else
@@ -9709,11 +9655,24 @@ void MoonUpdate(bool release=false) {
 		if (!InitializeApi()) return;
 		const TickAudit audit{};
 		++g_tickCount;
+        ReadNativeStage();
 		const auto now = std::chrono::steady_clock::now();
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
-			if (g_stagePanel.scene)
-			{
+			if (changedTracks && stagePresent && (stageNow.mountStatus!=GAKU_STAGE_STATUS_LOADED || changedMount!=stageNow.activeStageId)) {
+                changedTracks=0; stageNotice.clear();
+            }
+            if (g_stagePanel.stock) {
+                if (!stageLoaded() || g_stagePanel.stage!=stageNow.activeStageId) {
+                    localStage.invalidate();
+                    moonSaved.clear();aimValid=false;stagePlaying=false;
+                    DropExpiredStageLeasesLocked();
+                    std::erase_if(g_lights, [](const LightInfo& light) { return IsStageFixtureLocked(light.id); });
+                    g_stagePanel={}; stageNotice.clear();
+                    g_stageScanHold=now+std::chrono::seconds(3); ++g_scanRevision;
+                }
+            } else if (g_stagePanel.scene)
+            {
 				GakuStageLightingStateV1 service{};
 				GakuStageLightingSnapshotV1 snapshot{};
 				if (!g_host || !g_host->queryService || g_host->queryService(g_host->hostContext,
@@ -9743,7 +9702,10 @@ void MoonUpdate(bool release=false) {
 			if (g_hasActiveSceneHandle && activeScene != g_lastActiveSceneHandle)
 			{
 				std::lock_guard<std::mutex> lock(g_mutex);
-				g_lastSceneChangeTick.store(GetTickCount64(), std::memory_order_relaxed);
+				if (g_stagePanel.stock) {
+                    localStage.invalidate();g_stagePanel={};changedTracks=0;stageNotice.clear();moonSaved.clear();aimValid=false;
+                }
+                g_lastSceneChangeTick.store(GetTickCount64(), std::memory_order_relaxed);
 				Log("[LTM] scene changed %d -> %d; dropping stale lights=%zu tracks=%zu",
 					g_lastActiveSceneHandle, activeScene, g_lights.size(), g_tracks.size());
 				for (Track& old : g_tracks) g_retiredTracks.push_back(std::move(old));
@@ -9827,10 +9789,10 @@ void MoonUpdate(bool release=false) {
 		const bool scanning = g_scanRequested.exchange(false, std::memory_order_relaxed);
 		// Never call FindObjectsOfType while GakuStage is loading or unloading: the
 		// scene is in flux and the guarded GameAssembly faults inside its GC check.
-		bool stageChanging = false;
+		bool stageChanging = stagePresent && stageNow.mountStatus==GAKU_STAGE_STATUS_LOADING;
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
-			if (g_stagePanel.scene)
+			if (scanning && !stageChanging && g_stagePanel.scene && !g_stagePanel.stock)
 			{
 				GakuStageLightingStateV1 service{};
 				GakuStageLightingSnapshotV1 snapshot{};
@@ -9990,6 +9952,7 @@ void MoonUpdate(bool release=false) {
 
 		const auto phaseStart = std::chrono::steady_clock::now();
 		PollTransport();
+        Dmx::update();
 		RefreshActorNamesFromMotion();
 		const auto afterPoll = std::chrono::steady_clock::now();
 		EnsureActorEntry();
@@ -10055,6 +10018,7 @@ void MoonUpdate(bool release=false) {
 
 	void Shutdown(void*)
 	{
+        {std::lock_guard<std::mutex> lock(g_mutex);Dmx::stop("已关闭");}
 		if (g_host && g_host->queryService)
 		{
 			static GakuRenderFrameService renderService{};
@@ -10083,14 +10047,14 @@ namespace
 {
 	const char* kMaintainers[] = { "GakuLTM" };
 	const GakuPluginLocalizedTextV1 kSummaries[] = {
-		{ "zh-Hans", "Live 灯光台：枚举场景灯光，按 GakuMotion 时间轴关键帧驱动开关、位置与朝向" },
-		{ "en", "Live lighting desk: lights from the current scene, keyframed on the GakuMotion timeline" }
+		{ "zh-Hans", "Live 灯光台，支持原生灯具接管，跟随 GakuMotion 或 GakuStage 2.0 时间轴" },
+		{ "en", "Live lighting desk with native fixtures and GakuMotion or GakuStage 2.0 timing" }
 	};
 	const GakuPluginMetadataV1 kMetadata = {
 		GAKU_METADATA_ABI_VERSION, sizeof(GakuPluginMetadataV1),
 		"", 1, 0, kMaintainers,
 		"", "dev",
-		"Live 灯光台：场景灯光枚举 + 关键帧时间轴（联动 GakuMotion 播放时钟）",
+		"Live 灯光台，联动 GakuMotion 和 GakuStage 2.0",
 		2, 0, kSummaries,
 		"", "", "",
 		"MIT", "1.1.0", 0, 0, nullptr, 0, 0, nullptr

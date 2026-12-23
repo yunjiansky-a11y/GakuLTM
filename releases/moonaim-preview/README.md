@@ -1,28 +1,38 @@
-# GakuLTM · 月之龟角色追光测试版（MoonAim）
+# GakuLTM 0.12.0-beta.2 · 月之龟实体摇头灯测试版
 
-[下载 Windows 测试包](https://github.com/yunjiansky-a11y/GakuLTM/raw/main/releases/moonaim-preview/GakuLTM-MoonAim.zip)
+从 [GakuMotion PR #18](https://github.com/crested-ezios/GakuMotion/pull/18) 的 dc84c72ac4f3c2d8771697670f8f115ad6493c55 移植 GkArtNet、GkArtNetProtocol、GkLiveEquipment、GakuMotionLiveEquipment 和协议测试。许可见 GakuMotion-LICENSE.txt。LTM 自有桥接位于 src/Dmx.inl。未移植镜头、角色、物理或 Motion 的游戏设备任务钩子。
 
-这版把月之龟舞台的灯分成两组。主光用冷暖两种白光跟随角色，其他摇头灯和 PAR 灯随 GakuMotion 时间轴变色、扫动。角色移动时，主光根据角色位置重新计算方向。扫光以角色为中心向左右各展开约 45°，不同灯位错开转动。
+## 使用
 
-## 怎么试
+退出游戏，备份旧 GakuLTM.dll 和 GakuLTM.UI 到插件目录外。将包内 GakuLoader 目录合并到游戏根目录。仅更新 LTM，不替换 Motion、Stage 或 Localify。核对面板版本 0.12.0-beta.2。回退时退出游戏并恢复 DLL 和 UI。
 
-1. 完全退出游戏，备份原有的 `GakuLTM.dll` 和 `GakuLTM.UI` 文件夹。请先安装支持舞台灯具接管的 GakuStage 和 GakuMotion。
-2. 将压缩包里的 DLL 和整个 UI 文件夹复制到 `GakuLoader/plugins/`。两份 JSON 留在方便选择的位置。
-3. 启动游戏，用 GakuStage 挂载月之龟 `env_3d_live_hmsz001-00-noon`。等舞台加载完成，再打开 GakuLTM，接管原生灯并导入对应预设。
-4. 启用时间轴跟随，从 GakuMotion 播放。切换舞台前先停止播放、释放灯具。要回退时，退出游戏并恢复备份。
+在「舞台」选择 Art-Net 目标，接收默认关闭。
 
-| 预设 | 时长 | 适用场景 |
-| --- | --- | --- |
-| [MoonAim_SOS.json](presets/MoonAim_SOS.json) | 131.8 秒 | SOS 单人演出 |
-| [MoonAim_266s.json](presets/MoonAim_266s.json) | 266.3 秒 | 长时间扫光演示，按时长编排 |
+- **LTM 已接管的舞台灯**。挂载 Stage 2.0 原生舞台，必要时暂停 Stage 灯轨，再一键接管或导入对应预设，打开时间轴跟随。月之龟 env_3d_live_hmsz001-00-noon 可用随包的 34 轨预设。按灯具路径排序配接，点光源使用 Wash，聚光灯使用 MovingHead。支持开关、亮度、RGB、聚光灯相对水平和俯仰角、光锥角。设备专属的噪声、镜面和激光字段不映射到普通 Unity 灯。月之龟 VLB 分组沿用 LTM 追光逻辑。
+- **Motion 原生 Live 设备**。需要 Motion 已实现并启用 gakumotion.live-equipment/v1，且已进入有设备的 Live。不能假定 54yq 的任意版本均有此接口。按 PR 的说明在 Motion 的 live_equipment.json 启用 enabled 并关闭 artnet，避免两个接收器争用端口。通过 Motion 写入摇头灯、染色灯、普通灯和虚拟激光的参数。请勿同时在 Motion 手动编辑同一设备，写入会替换该设备的手动覆盖。此模式不依赖 LTM 跟随开关。
 
-## 测试范围
+## QLC+ 4.x
 
-两份预设各有 34 条原生灯轨道。灯架上的体积光按组联动，舞台地面发光材质和灯珠贴图不在控制范围内。若游戏没有提供有效的角色位置，光束会按预设转动。多人场景和其他舞台尚未验证。
+1. 固定本次灯具列表后点「导出 QLC+ 配接」。目录为 GakuLoader/plugins/GakuLTM-QLC。导出会更新同名文件，个人编辑的工程请另存。更换舞台或灯具列表后重新导出。
+2. 将该目录中的五份 .qxf 安装到 QLC+ 用户灯具目录，再打开 GakuMotion-Live.qxw。名称沿用 PR。核对 Art-Net 输出目标 127.0.0.1，UDP 6454，从 U0 开始。仅支持同机接收。
+3. 在 LTM 点「开始接收」。先把最后一个 Universe 的 Grand Master 设为 255、Global Takeover 设为 0。第一盏灯从 U0 通道 1 开始，依次设置 Control、Intensity、Red、Green、Blue 为 255、128、255、0、0。摇头灯 Pan/Tilt 各用两通道，中位粗调 128、微调 0。
+4. Control 128–255 接管，0–127 释放。Global Takeover 达到 128 时完整通道组都受控。QLC+ 接管通道使用 HTP。停止场景时需确保其他场景也未占用控制通道。断流会保持最后一帧，紧急停止请点「停止并释放」。Stage 模式回到 LTM 编排，再点「释放全部」和「恢复 Stage 灯轨」交还舞台。换舞台前先停止。
 
-已检查 DLL 编译、导出符号、灯位匹配和压缩包完整性。运行时优先按灯具 ID 查找组件，接口不可用时会重新扫描。追光精度、帧率和闪烁改善仍需实机验证。反馈时请附舞台编号、播放时间、使用的预设，以及日志中含 `[LTM] aim valid=` 的行。
+## 验证
 
-## SHA-256
+已做 Windows x64 交叉编译、协议与模拟设备测试、QLC+ XML 解析和 Chromium 模拟面板测试。未做实机游戏、Windows UDP 回环、真实 QLC+ 导入和设备任务验证。源码包可用 Python ziglang 0.13.0 运行 python build.py。测试命令如下。
 
-- 测试包 `8e78281d977b247a3f09fc54a5933303e8b45bf2f1209e3c86952ee76d1608ee`
-- DLL `6cfe17a32038c61728d92a487bfd05c37071f8d121ab3aadc61a7e7fa051f04e`
+```sh
+g++ -std=c++20 -Isrc -Iinclude tests/dmx.cpp src/GkArtNet.cpp -o dmx && ./dmx qlc-test
+g++ -std=c++20 -Isrc -Iinclude tests/routing.cpp src/GkArtNet.cpp -o routing && ./routing
+g++ -std=c++20 -Iinclude tests/bridge.cpp -o bridge && ./bridge
+python tests/ui.py
+```
+
+## beta.2 实体灯头
+
+使用月之龟舞台和 MoonAim_SOS.json，启用时间轴跟随。原有分组需要 LightShaft_01、LightShaft_02 和 SpotLight_Chara_cut-74 三个带 VLB 的灯位。建议先不用 Art-Net，在演出播放时观察模型。
+
+- 在 EquipmentReceiver_hmsz-001 下的 lightmoving 灯具中查找 LiveLightBasic 的 horizontal 与 vertical。只有确认转轴属于当前光束的层级时，才按灯架安装姿态求解水平和俯仰。原生转轴控制无需 Motion 的设备服务。仅覆盖这组摇头灯。
+- 「舞台」页的实体转轴绑定数以找到的摇头灯光束为单位。0/N 表示没能驱动这些实体轴，请查看日志中 [LTM] pivot 行。没有这行计数表示没有缓存相应光束。未匹配的灯沿用光束模式。释放全部后，仍有效的已绑定灯具会恢复接管时的本地角度。
+- 此版没有在游戏内确认月之龟模型与设备组件的相对层级。只在模拟环境验证了数学解算、UI 和编译。源码附 tests/pivot.py，可用 Python 和 g++ 运行。
