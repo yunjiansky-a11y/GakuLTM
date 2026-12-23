@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GakuLTM 灯光台</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=0.12.0-beta.2">
 </head>
 <body>
   <header class="topbar">
@@ -32,6 +32,24 @@
       <button id="stage-takeover-all" class="btn btn-primary" type="button">一键接管原生灯</button>
       <button id="stage-release-all" class="btn" type="button">释放全部</button>
       <button id="btn-rescan" class="btn" type="button">重新扫描</button>
+    </div>
+    <div class="stage-options">
+      <label>跟随时间轴 <select id="clock-source" class="btn">
+        <option value="motion">GakuMotion</option>
+        <option value="stage">GakuStage 2.0</option>
+      </select></label>
+      <button id="stage-yield" class="btn" type="button" hidden>暂停 Stage 灯轨</button>
+      <button id="stage-return" class="btn" type="button" hidden>恢复 Stage 灯轨</button>
+    </div>
+    <div class="stage-options" id="dmx">
+      <label>Art-Net <select class="btn" id="dmx-mode">
+        <option value="stage">LTM 已接管的舞台灯</option>
+        <option value="live">Motion 原生 Live 设备</option>
+      </select></label>
+      <button class="btn" id="dmx-export">导出 QLC+ 配接</button>
+      <button class="btn" id="dmx-start">开始接收</button>
+      <button class="btn" id="dmx-stop" disabled>停止并释放</button>
+      <span class="hint" role="status" id="dmx-status">已关闭</span>
     </div>
     <div id="stage-summary" class="stage-summary" role="status">等待 GakuStage 挂载舞台</div>
     <div id="stage-light-status" class="hint" role="status">等待 GakuStage 挂载舞台</div>
@@ -117,12 +135,12 @@
   <section id="pane-play" class="pane hidden">
     <div class="pane-head">
       <h2>播放</h2>
-      <span class="hint">跟随 GakuMotion 时间轴驱动灯光；GakuMotion 未注册走带工具时用 Ctrl+M 面板播放。</span>
+      <span class="hint">到「舞台」选择时间轴，在对应插件中控制播放。</span>
     </div>
     <div class="play-grid">
       <section class="play-card">
         <h3>时间轴</h3>
-        <label class="switch" title="开启后按 GakuMotion 播放时间驱动灯光">
+        <label class="switch" title="按所选时间轴驱动灯光">
           <input type="checkbox" id="follow">
           <span class="switch-track"><span class="switch-knob"></span></span>
           <span class="switch-label">跟随时间轴</span>
@@ -282,6 +300,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=0.10.0-beta.2"></script>
+  <script src="app.js?v=0.12.0-beta.2"></script>
 </body>
 </html>

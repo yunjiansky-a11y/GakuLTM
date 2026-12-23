@@ -276,7 +276,7 @@ async function pollState() {
       renderActorRigControls()
     }
   } catch (error) {
-    setMotionPill('off', 'GakuMotion 未连接')
+    setMotionPill('off', '灯光台未连接')
   }
 }
 
@@ -328,13 +328,15 @@ function applyTransport(result) {
   if (followInput.checked !== state.follow) followInput.checked = state.follow
   if (!state.transport.playing) state.previewTime = Number(result.previewTime ?? result.time) || 0
 
+  const clock = result.clockSource === 'gakustage' ||
+    (result.clockSource !== 'gakumotion' && state.stage.stageClock) ? 'GakuStage' : 'GakuMotion'
   if (result.clockSource === 'off') setMotionPill('off', '灯光跟随已关闭')
   else if (result.clockSource === 'preview') setMotionPill('on', '灯光手动预览')
-  else if (result.clockSource === 'held') setMotionPill('off', 'GakuMotion 断开，保持灯光')
-  else if (!state.transport.available) setMotionPill('off', '等待 GakuMotion 时钟')
-  else if (state.transport.playing) setMotionPill('play', 'GakuMotion 播放中')
-  else if (state.transport.state === 'paused') setMotionPill('on', 'GakuMotion 已暂停')
-  else setMotionPill('on', 'GakuMotion 已连接 · 待机')
+  else if (result.clockSource === 'held') setMotionPill('off', clock + ' 断开，保持灯光')
+  else if (!state.transport.available) setMotionPill('off', '等待 ' + clock + ' 时钟')
+  else if (state.transport.playing) setMotionPill('play', clock + ' 播放中')
+  else if (state.transport.state === 'paused') setMotionPill('on', clock + ' 已暂停')
+  else setMotionPill('on', clock + ' 已连接 · 待机')
 }
 
 function setMotionPill(kind, text) {
@@ -351,7 +353,8 @@ function stageFixture(id) {
 }
 
 function isStageNative(light) {
-  return light.stageNative || light.path === STAGE_FIXTURE_PATH || Boolean(stageFixture(light.id))
+  return light.stageNative || light.path === STAGE_FIXTURE_PATH || Boolean(stageFixture(light.id)) ||
+    (state.stage.stock && !light.created && [0, 2].includes(light.type) && light.path?.startsWith('RealLight/'))
 }
 
 function renderStageLight() {
@@ -364,15 +367,30 @@ function renderStageLight() {
     unsupported: '当前舞台没有可接管的灯具',
     service_unavailable: '当前 GakuStage 版本不提供灯具接管',
     timeline_unavailable: '原生时间轴未就绪，请在 GakuStage 查看状态',
+    native_active: 'Stage 正在驱动灯光，请先暂停 Stage 灯轨',
+    groups_off: '请检查 Stage 的局部光、光束组及保留摄影光设置',
+    ambiguous: '找到多个原生灯光场景，请卸载多余舞台后重新扫描',
+    scan_required: '等待扫描 RealLight，若未找到灯具请在舞台加载完后重新扫描',
     scanning: '正在识别舞台灯具…',
     ready: stage.fixtures.length + ' 盏可交接灯具',
   }
   const text = state.stageDisconnected ? '无法读取舞台灯状态' : labels[stage.status] || labels.waiting
-  const message = stage.stage ? stage.stage + ' · ' + text : text
+  const pending = Boolean(state.switchingStage || stage.switching)
+  const clock = document.getElementById('clock-source')
+  if (!state.switchingStage) clock.value = stage.stageClock ? 'stage' : 'motion'
+  const pause = document.getElementById('stage-yield')
+  const resume = document.getElementById('stage-return')
+  pause.hidden = !stage.stock || stage.status !== 'native_active'
+  resume.hidden = !stage.stock || !stage.changed
+  const hint = stage.status === 'native_active'
+    ? '暂停会影响整个舞台的灯光、设备和投影轨。释放全部后可恢复。'
+    : stage.changed ? '退出或换舞台前，请先释放全部，再恢复 Stage 灯轨。' : ''
+  const pivot = stage.moving ? '实体转轴绑定 ' + stage.heads + '/' + stage.moving + (stage.heads ? '' : ' · 请检查日志中的 [LTM] pivot') : ''
+  const message = [pivot, stage.notice, hint].filter(Boolean).join(' · ')
   if (status.textContent !== message) status.textContent = message
 
   const fixtures = stage.status === 'ready' ? stage.fixtures : []
-  const disabled = Boolean(state.stageDisconnected || state.stageAction || state.trackOperation || state.stageTracksStale)
+  const disabled = Boolean(pending || state.stageDisconnected || state.stageAction || state.trackOperation || state.stageTracksStale)
   const leasedCount = fixtures.filter((fixture) => fixture.leased).length
   const summary = document.getElementById('stage-summary')
   if (summary) {
@@ -381,6 +399,8 @@ function renderStageLight() {
       (stage.status === 'ready' ? ' · 已接管 ' + leasedCount + '/' + fixtures.length : '')
   }
   const bulk = Boolean(state.stageBulk)
+  clock.disabled = disabled || bulk
+  pause.disabled = resume.disabled = disabled || bulk || leasedCount > 0
   const takeAll = document.getElementById('stage-takeover-all')
   if (takeAll) takeAll.disabled = disabled || bulk || stage.status !== 'ready' || !fixtures.some((fixture) => !fixture.leased)
   const releaseAll = document.getElementById('stage-release-all')
@@ -398,7 +418,7 @@ function renderStageLight() {
         h('div', { class: 'light-name', text: name, title: name }),
         h('div', { class: 'light-path', text: path, title: path }),
         h('div', { class: leased ? 'light-added' : 'light-path', role: 'status',
-          text: (pending ? '正在交接…' : leased ? 'LTM 接管中' : '原生轨道控制') + (beam ? ' · VLB' : '') })),
+          text: (pending ? '正在交接…' : leased ? 'LTM 接管中' : stage.stock ? '等待接管' : '原生轨道控制') + (beam ? ' · VLB' : '') })),
       h('button', { class: 'btn light-add', type: 'button', text: label, disabled,
         'aria-label': label + ' ' + name, onclick: () => changeStageLight(id, leased) }))
   }))
@@ -408,7 +428,7 @@ function applyStage(stage) {
   const previous = state.stage
   const fixtures = Array.isArray(stage.fixtures) ? stage.fixtures : []
   const leasedIds = (items) => items.filter((fixture) => fixture.leased).map((fixture) => fixture.id).sort().join(',')
-  const sceneChanged = stage.scene !== previous.scene
+  const sceneChanged = stage.scene !== previous.scene || stage.stage !== previous.stage
   const leasesChanged = leasedIds(fixtures) !== leasedIds(previous.fixtures)
   if (sceneChanged || leasesChanged) {
     state.stageTrackRevision += 1
@@ -417,7 +437,7 @@ function applyStage(stage) {
   }
   state.stage = { ...stage, fixtures }
   state.stageDisconnected = false
-  if (sceneChanged || fixtures.map((fixture) => fixture.id).join(',') !== previous.fixtures.map((fixture) => fixture.id).join(',')) renderLights()
+  if (sceneChanged || stage.stock !== previous.stock || fixtures.map((fixture) => fixture.id).join(',') !== previous.fixtures.map((fixture) => fixture.id).join(',')) renderLights()
   renderStageLight()
 }
 
@@ -510,6 +530,8 @@ async function changeStageLight(id, release) {
 }
 
 function requireStage(stage, expected) {
+  if (stage.status === 'native_active') throw new Error('请先在「舞台」页暂停 Stage 灯轨')
+  if (stage.switching) throw new Error('正在切换灯轨，请等待舞台确认')
   if (stage.status !== 'ready' || !stage.scene) throw new Error('请先挂载舞台并等待原生灯就绪')
   if (expected && (stage.scene !== expected.scene || stage.stage !== expected.stage)) {
     throw new Error('舞台已切换，操作已停止')
@@ -522,19 +544,25 @@ function matchRigTracks(data, stage) {
   if (!Array.isArray(source?.tracks) || !source.tracks.length) {
     throw new Error('JSON 中没有可用的灯光轨道')
   }
-  if (data.stage && stage.stage && data.stage !== stage.stage) {
-    throw new Error('请先挂载 JSON 对应的舞台 ' + data.stage)
+  const mismatch = [data.stage, source.stage].find((id) => id && id !== stage.stage)
+  if (mismatch) {
+    throw new Error('请先挂载 JSON 对应的舞台 ' + mismatch)
   }
   if (source.tracks.length > 256) throw new Error('灯光轨道不能超过 256 条')
   const matched = []
   const used = new Set()
+  const paths = new Map(), names = new Map()
+  for (const fixture of stage.fixtures) {
+    for (const [map, value] of [[paths, fixture.path], [names, fixture.name]]) {
+      if (value) map.set(value, map.has(value) ? null : fixture)
+    }
+  }
   for (const track of source.tracks) {
     if (!track || typeof track !== 'object') throw new Error('JSON 灯光轨道格式无效')
-    const candidates = stage.fixtures.filter((f) => track.path ? f.path === track.path : f.name === track.name)
-    if (candidates.length !== 1) {
-      throw new Error((candidates.length ? '灯具路径重复 ' : '当前舞台缺少灯具 ') + (track.path || track.name || track.id))
+    const fixture = track.path ? paths.get(track.path) : names.get(track.name)
+    if (!fixture) {
+      throw new Error((fixture === null ? '灯具路径重复 ' : '当前舞台缺少灯具 ') + (track.path || track.name || track.id))
     }
-    const fixture = candidates[0]
     if (used.has(fixture.id)) throw new Error('JSON 重复引用灯具 ' + fixture.path)
     used.add(fixture.id)
     if (!Array.isArray(track.keys) || track.keys.length > 4096) {
@@ -565,7 +593,7 @@ async function stageCommand(id, scene, release) {
       if (!state.stageBulk) applyStage(stage)
       return stage
     }
-    await sleep(120)
+    await sleep(40)
   } while (performance.now() < deadline)
   throw new Error('等待灯具响应超时')
 }
@@ -1170,7 +1198,7 @@ function deleteKey(track, key) {
 function setTrackControlsLocked(locked) {
   for (const id of ['light-list', 'track-list', 'move-strip', 'key-editor', 'tl-canvas', 'tl-add',
     'tl-capture', 'tl-delete', 'follow', 'btn-create', 'create-backdrop', 'btn-presets', 'modal-backdrop', 'btn-reset',
-    'stage-takeover-all', 'stage-release-all', 'btn-import-json']) {
+    'stage-yield', 'stage-return', 'clock-source', 'stage-takeover-all', 'stage-release-all', 'btn-import-json']) {
     document.getElementById(id).inert = locked
   }
   renderStageLight()
@@ -2079,6 +2107,28 @@ document.getElementById('tl-fit').addEventListener('click', () => {
 })
 
 for (const button of document.querySelectorAll('.tab')) button.addEventListener('click', () => showPane(button.dataset.tab))
+async function stageOption(method, params) {
+  if (state.switchingStage || state.stageAction || state.stageBulk || state.trackOperation) return
+  state.switchingStage = true
+  state.stageActionRevision++
+  renderStageLight()
+  try {
+    await request(method, params)
+    applyStage(await request('lighting.stage.state'))
+  } catch (error) {
+    toast(error.message)
+  } finally {
+    state.switchingStage = false
+    renderStageLight()
+    pollStageLight()
+  }
+}
+document.getElementById('clock-source').addEventListener('change', (event) =>
+  stageOption('lighting.clock.select', {source: event.target.value}))
+for (const [id, restore] of [['stage-yield', false], ['stage-return', true]]) {
+  document.getElementById(id).addEventListener('click', () =>
+    stageOption('lighting.stage.tracks', {stage: state.stage.stage, restore}))
+}
 document.getElementById('stage-takeover-all').addEventListener('click', takeoverAllStage)
 document.getElementById('stage-release-all').addEventListener('click', releaseAllStage)
 document.getElementById('btn-import-json').addEventListener('click', openImportDialog)
@@ -2093,3 +2143,27 @@ const initialPane = location.hash.replace('#', '')
 if (['stage', 'light', 'arrange', 'play'].includes(initialPane)) showPane(initialPane)
 
 initialize()
+
+// Art-Net commands execute on the plugin tick. Never arm on UI load.
+let dmxRevision = 0
+async function refreshDmx(action) {
+  const rev = ++dmxRevision
+  const el = key => document.getElementById('dmx-' + key)
+  try {
+    const result = await request('lighting.dmx', {action, live:el('mode').value === 'live'})
+    if (rev !== dmxRevision) return
+    el('status').textContent = result.busy ? '等待插件确认…' : result.note || '已关闭'
+    el('start').disabled = el('export').disabled = el('mode').disabled = !!(result.busy || result.running)
+    el('stop').disabled = !!result.busy || !result.running
+    if (result.busy && action) setTimeout(() => refreshDmx(), 180)
+  } catch (err) {
+    if (rev === dmxRevision) el('status').textContent = err.message
+  }
+}
+for (const action of ['start','stop','export']) {
+  document.getElementById('dmx-' + action).addEventListener('click', () => refreshDmx(action))
+}
+if (bridgeAvailable) {
+  refreshDmx()
+  setInterval(() => { if (!document.hidden && !document.getElementById('pane-stage').classList.contains('hidden')) refreshDmx() },1000)
+}

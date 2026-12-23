@@ -2,6 +2,14 @@
 
 《学园偶像大师》PC 端的自定义灯光插件（GakuLoader 插件）。在**偶像摄影（摄影棚）**和 **Live 场景**里放置、编排灯光，按 [GakuMotion](https://github.com/crested-ezios/GakuMotion) 的演出时间轴自动变化，并能与 Blender 双向互换灯光预设。
 
+## v0.12.0-beta.2 · 月之龟实体摇头灯测试版
+
+[源码、构建与测试说明](releases/moonaim-preview/README.md) · [转轴解算测试](releases/moonaim-preview/tests/pivot.py)
+
+新增 GakuStage 2.0 时间轴、Art-Net 本机接收和 QLC+ 配接导出。月之龟摇头灯会尝试绑定水平与俯仰轴，未匹配时沿用光束模式。游戏内绑定和真实控台联动仍待验证。下方 v0.10.0 和目录内旧版 ZIP 保留作历史下载。
+
+感谢 [GakuMotion #18](https://github.com/crested-ezios/GakuMotion/pull/18) 的设备及 Art-Net 实现。多人角色名按实例 ID 匹配，相关接口贡献见 [@yunjiansky-a11y 的 GakuMotion #19](https://github.com/crested-ezios/GakuMotion/pull/19)。
+
 ## [v0.10.0-beta.2 · 灯光台 UI 重排与原生灯架联动](https://github.com/yunjiansky-a11y/GakuLTM/releases/tag/v0.10.0-beta.2)
 
 [下载 Windows 完整插件](https://github.com/yunjiansky-a11y/GakuLTM/releases/download/v0.10.0-beta.2/GakuLTM-v0.10.0-beta.2-Windows.zip) · [源码与示例](releases/moonaim-preview/)
